@@ -52,10 +52,23 @@ drained by whoever asked most. Instead:
    `payment.lastValidBlockHeight`. The approval exists once it lands; until
    then `attested` is `false` and `attestation` is `null`.
 
-What the transaction holds, and where the deposit goes:
+Desktop 0.1.26 requests a compute budget on requester-paid approvals.
+For example, it sends `{"computeUnitPriceMicroLamports":"25000","marginPercent":20,"maxPriorityFeeLamports":"50000"}`
+in the optional `computeBudget` field. The unit price is a positive decimal u64.
+The cap is a decimal string from 0 to 50,000 lamports. The margin is 20 percent.
+
+The service simulates the unsigned payment with a 1,400,000-unit limit and a
+zero price. It rounds 120 percent of consumed units up and limits the result
+to 1,400,000 units. It then lowers the requested price as needed so the
+rounded-up priority fee fits the requested cap. It fetches the signing
+blockhash after simulation. The signed message begins with SetComputeUnitLimit
+and SetComputeUnitPrice, followed by the payment instructions. Clients that omit
+`computeBudget` receive the payment instructions alone.
+
+The payment instructions depend on the target.
 
 - Task approval (program revision 9): one `record_task_moderation`
-  instruction and nothing else. Your wallet is its last account,
+  instruction. Your wallet is its last account,
   `rent_payer`, so the program takes the deposit (`payment.depositLamports`)
   from your wallet itself, and the record notes that you paid it. When the
   finished task is closed (`close_task`), the deposit comes back to your
@@ -68,11 +81,14 @@ What the transaction holds, and where the deposit goes:
 Either way the transaction lands whole or not at all, so you never pay for
 an approval you do not get.
 
-Check before you sign:
+Check the following before signing.
+
+- If you requested a budget, verify the first two instructions against your
+  price, cap and simulation of the payment.
 
 - the fee payer is your wallet, the message is version 0, and there are no
   address lookup tables;
-- for a task: exactly one instruction, a `record_task_moderation` of program
+- for a task, the payment instruction is a `record_task_moderation` of program
   `HJsZ53Zb27b8QMRbQpuDngE44AdwCGxvEZr61Zmxw1xK` for your task and your hash,
   in which your wallet appears once, as its seventh and last account
   (`rent_payer`);
@@ -83,7 +99,7 @@ Check before you sign:
 
 A record that already exists costs nothing to renew: `depositLamports` is
 `"0"`, and its deposit still goes back to whoever paid it first. For a
-listing the transaction then holds only the approval.
+listing the transfer is then omitted.
 
 A request with no `payer` is refused with **HTTP 402**. A self-hoster who
 wants their own signer to pay for every approval sets `REQUESTER_PAYS=false`;
@@ -409,7 +425,8 @@ How it runs:
 
 `GET /v1/info` discloses the signer pubkey, cluster, `policyHash`,
 `scannerHash` (+ the descriptor string it hashes), the attestation TTL, the
-program revision it signs for (`signingRevision`) and whether the heartbeat
+program revision it signs for (`signingRevision`), requester compute budget support
+(`requesterComputeBudget`) and whether the heartbeat
 is on.
 Re-derive both hashes from this repo's `src/policy.ts` / `src/scan.ts` to
 check a deployment runs the published policy.

@@ -76,6 +76,9 @@ const state = vi.hoisted(() => ({
     | undefined,
   fetchCalls: [] as Array<{ method: string; url: string }>,
   blockhash: "",
+  probe: "",
+  units: 80_001n as bigint | null,
+  simulationError: null as string | null,
   listingData: undefined as
     | { specHash: Uint8Array; specUri: string; authority: string }
     | undefined,
@@ -93,10 +96,19 @@ vi.mock("@solana/kit", async (importOriginal) => {
   return {
     ...actual,
     createSolanaRpc: () => ({
+      simulateTransaction: (wire: string, options: unknown) => ({
+        send: async () => {
+          expect(options).toEqual({ encoding: "base64", commitment: "confirmed", sigVerify: false, replaceRecentBlockhash: true });
+          state.events.push("simulate");
+          state.probe = wire;
+          return { value: { err: state.simulationError, unitsConsumed: state.units } };
+        },
+      }),
       getLatestBlockhash: () => ({
-        send: async () => ({
-          value: { blockhash: state.blockhash, lastValidBlockHeight: 4242n },
-        }),
+        send: async () => {
+          state.events.push("blockhash");
+          return { value: { blockhash: state.blockhash, lastValidBlockHeight: 4242n } };
+        },
       }),
       getAccountInfo: (account: string) => ({
         send: async () => {
@@ -324,6 +336,9 @@ beforeEach(() => {
   state.rent = 1_838_960n;
   state.rentAsked = [];
   state.sent = [];
+  state.probe = "";
+  state.units = 80_001n;
+  state.simulationError = null;
   state.blockhash = base58Encode(new Uint8Array(32).fill(7));
   __resetRateLimiterForTests();
   vi.stubGlobal(
@@ -888,6 +903,7 @@ describe("over HTTP", () => {
     const info = (await (await handler(new Request(`${BASE}/v1/info`))).json()) as Record<string, unknown>;
     expect(info.requesterPays).toBe(true);
     expect(info.signingRevision).toBe(9);
+    expect(info.requesterComputeBudget).toBe(true);
 
     process.env.REQUESTER_PAYS = "false";
     const paying = (await (await handler(new Request(`${BASE}/v1/info`))).json()) as Record<string, unknown>;
@@ -974,6 +990,76 @@ describe("over HTTP", () => {
     expect(decoded.instructions[0]!.accounts[6]).toBe(PAYER);
 
     expect(state.events).not.toContain("sendTransaction");
+  });
+
+  it.each([
+    { kind: "tasks", units: 80_001n, price: "25000", cap: "50000", limit: 96_002, bid: 25_000n, steps: 1 },
+    { kind: "listings", units: 80_001n, price: "18446744073709551615", cap: "50000", limit: 96_002, bid: 520_822n, steps: 2 },
+    { kind: "listings", units: 1_399_999n, price: "99000", cap: "105", limit: 1_400_000, bid: 75n, steps: 1 },
+    { kind: "tasks", units: 80_001n, price: "1000", cap: "0", limit: 96_002, bid: 0n, steps: 1 },
+  ])("returns a signed budget for $kind ($cap cap, $steps payment steps)", async row => {
+    installModeratorKey();
+    state.units = row.units;
+    const target = await canonical(PAYLOAD);
+    state.listingData = { specHash: target.bytes, specUri: registryServes(target.hex), authority: PROVIDER };
+    if (row.kind === "listings" && row.steps === 1)
+      state.recordAccount = { owner: AGENC_COORDINATION_PROGRAM_ADDRESS, lamports: state.rent };
+    const handler = createModerationApi({ jobSpecRegistryUrl: REGISTRY, jobSpecRegistryToken: null });
+    const response = await handler(post("/v1/moderation/" + row.kind, {
+      ...(row.kind === "tasks" ? { task: TASK, jobSpecHash: target.hex } : { listing: LISTING }),
+      spec: PAYLOAD, payer: PAYER,
+      computeBudget: { computeUnitPriceMicroLamports: row.price, maxPriorityFeeLamports: row.cap, marginPercent: 20 },
+    }));
+    expect(response.status).toBe(200);
+    const result = await response.json() as ModerationResult;
+    const signed = decode(result);
+    const probe = decodeWire(state.probe);
+    expectSignedByServiceOnly(signed);
+    expect(Object.values(probe.signatures)).toEqual([null, null]);
+    expect(probe.instructions.slice(2)).toEqual(signed.instructions.slice(2));
+    expect(signed.instructions).toHaveLength(2 + row.steps);
+    for (const [message, limit, price] of [[probe, 1_400_000, 0n], [signed, row.limit, row.bid]] as const) {
+      const pair = message.instructions.slice(0, 2);
+      expect(pair.map(ix => [ix.program, ix.accounts, ix.data[0], ix.data.length])).toEqual([
+        ["ComputeBudget111111111111111111111111111111", [], 2, 5],
+        ["ComputeBudget111111111111111111111111111111", [], 3, 9],
+      ]);
+      expect(Buffer.from(pair[0]!.data).readUInt32LE(1)).toBe(limit);
+      expect(Buffer.from(pair[1]!.data).readBigUInt64LE(1)).toBe(price);
+    }
+    expect(state.events.filter(e => ["simulate", "blockhash", "sendTransaction"].includes(e))).toEqual(["simulate", "blockhash"]);
+  });
+
+  it.each([null, 0n, 1_400_001n, 80_001n])("refuses failed or unusable simulation (%s)", async units => {
+    installModeratorKey();
+    const target = await canonical(PAYLOAD);
+    registryServes(target.hex);
+    state.units = units;
+    if (units === 80_001n) state.simulationError = "AccountNotFound";
+    const error = await rejection(attestTask(DEPS, { task: TASK, jobSpecHash: target.hex, spec: PAYLOAD, payer: PAYER,
+      computeBudget: { computeUnitPriceMicroLamports: "25000", maxPriorityFeeLamports: "50000", marginPercent: 20 } }));
+    expect(error.httpStatus).toBe(503);
+    expect(state.events).not.toContain("blockhash");
+    expect(state.sent).toEqual([]);
+  });
+
+  it.each([
+    { computeUnitPriceMicroLamports: 25000 }, { computeUnitPriceMicroLamports: "-1" },
+    { computeUnitPriceMicroLamports: "18446744073709551616" }, { maxPriorityFeeLamports: "50001" },
+    { maxPriorityFeeLamports: "1.5" }, { marginPercent: 200 },
+  ])("refuses malformed budget terms before a chain read (%j)", async overrides => {
+    const error = await rejection(attestTask(DEPS, { task: TASK, payer: PAYER, computeBudget: {
+      computeUnitPriceMicroLamports: "25000", maxPriorityFeeLamports: "50000", marginPercent: 20, ...overrides,
+    } }));
+    expect(error.httpStatus).toBe(400);
+    expect(state.events).toEqual([]);
+  });
+
+  it("refuses a requester budget on a service-paid request", async () => {
+    const error = await rejection(attestListing({ ...DEPS, requesterPays: false }, { listing: LISTING,
+      computeBudget: { computeUnitPriceMicroLamports: "25000", maxPriorityFeeLamports: "50000", marginPercent: 20 } }));
+    expect(error.httpStatus).toBe(400);
+    expect(state.events).toEqual([]);
   });
 
   it("answers the revision 9 refusals with their status and code", async () => {
