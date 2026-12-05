@@ -200,6 +200,7 @@ async function handleListings(config: ServiceConfig, request: Request): Promise<
     spec: optionalObject(body.spec),
     specUri: optionalString(body.specUri),
     payer: payerField(body),
+    computeBudget: body.computeBudget,
   });
   return json({ ok: true, attested: result.attestation !== null, ...result });
 }
@@ -220,6 +221,7 @@ async function handleTasks(config: ServiceConfig, request: Request): Promise<Res
     spec: optionalObject(body.spec),
     specUri: optionalString(body.specUri),
     payer: payerField(body),
+    computeBudget: body.computeBudget,
   });
   return json({ ok: true, attested: result.attestation !== null, ...result });
 }
@@ -298,6 +300,7 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
     specUri: optionalString(body.jobSpecUri),
     rawText,
     payer: payerField(body),
+    computeBudget: body.computeBudget,
   });
   return json({
     ok: true,
@@ -393,6 +396,7 @@ async function handleInfo(config: ServiceConfig): Promise<Response> {
     // Who pays for an approval: the caller (it names a `payer` and sends the
     // transaction it gets back) or, when false, this service's signer.
     requesterPays: config.requesterPays,
+    requesterComputeBudget: true,
     // The only program revision this build signs for (see revision.ts).
     signingRevision: SIGNING_SURFACE_REVISION,
     // The weekly moderation liveness heartbeat (see heartbeat.ts).

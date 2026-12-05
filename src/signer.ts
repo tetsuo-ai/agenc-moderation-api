@@ -109,6 +109,7 @@ import {
   unwrapPayload,
   type SpecRetrievability,
 } from "./retrievability.js";
+import { paymentBudget, requesterBudget } from "./compute-budget.js";
 import { requireSigningRevision } from "./revision.js";
 
 /** Machine-readable codes of the revision 9 refusals made before signing. */
@@ -566,6 +567,7 @@ async function recordDepositLamports(
  * service's half of it. Nothing is sent and no SOL leaves this service.
  */
 async function prepareRequesterPayment(params: {
+  computeBudget?: ReturnType<typeof requesterBudget>;
   rpcUrl: string;
   instruction: Instruction;
   moderator: TransactionSigner;
@@ -589,20 +591,21 @@ async function prepareRequesterPayment(params: {
 }): Promise<RequesterPayment> {
   const rpc = createSolanaRpc(params.rpcUrl);
   const deposit = await recordDepositLamports(rpc, params.record, params.recordSpace);
-  const { value: latestBlockhash } = await rpc
-    .getLatestBlockhash({ commitment: "confirmed" })
-    .send();
   const payer = params.payer;
   const instructions =
     params.deposit === "transfer" && deposit > 0n
       ? [systemTransfer(payer, params.moderator.address, deposit), params.instruction]
       : [params.instruction];
-  const message = pipe(
+  const build = (prefix: readonly Instruction[]) => pipe(
     createTransactionMessage({ version: 0 }),
     (m) => setTransactionMessageFeePayerSigner(payer, m),
-    (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, m),
-    (m) => appendTransactionMessageInstructions(instructions, m),
+    (m) => appendTransactionMessageInstructions([...prefix, ...instructions], m),
   );
+  const prefix = params.computeBudget ? await paymentBudget(rpc, build, params.computeBudget) : [];
+  const { value: latestBlockhash } = await rpc
+    .getLatestBlockhash({ commitment: "confirmed" })
+    .send();
+  const message = setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, build(prefix));
   const partial = await partiallySignTransactionMessageWithSigners(message);
   if (!(partial.signatures[params.moderator.address] instanceof Uint8Array)) {
     throw new Error("Moderation attestation transaction was not signed.");
@@ -713,8 +716,10 @@ export async function attestListing(
     specUri?: string;
     /** The wallet that pays for the approval and sends it (see {@link RequesterPayment}). */
     payer?: string;
+    computeBudget?: unknown;
   },
 ): Promise<ModerationResult> {
+  const computeBudget = requesterBudget(params.computeBudget, params.payer);
   const moderator = await tryLoadModeratorSigner();
   const payer = resolvePayer(deps, params.payer, moderator);
   const rpc = createSolanaRpc(deps.rpcUrl);
@@ -805,6 +810,7 @@ export async function attestListing(
       policyHash,
       ...attestedRetrievabilityFields(retrievability),
       payment: await prepareRequesterPayment({
+        computeBudget,
         rpcUrl: deps.rpcUrl,
         instruction,
         moderator,
@@ -868,8 +874,10 @@ export async function attestTask(
     rawText?: string;
     /** The wallet that pays for the approval and sends it (see {@link RequesterPayment}). */
     payer?: string;
+    computeBudget?: unknown;
   },
 ): Promise<ModerationResult> {
+  const computeBudget = requesterBudget(params.computeBudget, params.payer);
   const moderator = await tryLoadModeratorSigner();
   const payer = resolvePayer(deps, params.payer, moderator);
   const rpc = createSolanaRpc(deps.rpcUrl);
@@ -1068,6 +1076,7 @@ export async function attestTask(
       policyHash,
       ...attestedRetrievabilityFields(retrievability),
       payment: await prepareRequesterPayment({
+        computeBudget,
         rpcUrl: deps.rpcUrl,
         instruction,
         moderator,

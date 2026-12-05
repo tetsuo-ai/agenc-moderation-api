@@ -76,7 +76,7 @@ const moderationResult = {
         transaction: {
           type: "string",
           description:
-            "Base64 wire transaction signed by this service. The payer is its fee payer. For a " +
+            "Base64 wire transaction signed by this service. The payer is its fee payer. An optional computeBudget prefixes the signed limit and price. For a " +
             "task (program revision 9) it holds one record_task_moderation instruction whose " +
             "last account, rent_payer, is the payer: the program takes the deposit from the " +
             "payer and returns it to the task's creator when the task is closed. For a listing " +
@@ -134,6 +134,17 @@ const payerProperty = {
     "creator. A CLEAN answer then carries `payment`: the approval as a transaction for this " +
     "wallet to sign and send. Required unless the deployment pays for approvals itself " +
     "(GET /v1/info → requesterPays: false).",
+} as const;
+
+const computeBudgetProperty = {
+  type: "object",
+  description: "Optional on requester-paid payments. The service sizes the complete payment before signing.",
+  required: ["computeUnitPriceMicroLamports", "marginPercent", "maxPriorityFeeLamports"],
+  properties: {
+    computeUnitPriceMicroLamports: { type: "string", pattern: "^[1-9][0-9]{0,19}$", description: "Positive decimal u64." },
+    marginPercent: { type: "integer", enum: [20] },
+    maxPriorityFeeLamports: { type: "string", pattern: "^(0|[1-9][0-9]{0,4})$", description: "Decimal integer from 0 to 50000, inclusive." },
+  },
 } as const;
 
 const revisionRefusalDescription =
@@ -207,6 +218,7 @@ export function openApiDocument(): Record<string, unknown> {
                     spec: { type: "object", description: "Inline job-spec envelope or payload." },
                     specUri: { type: "string", description: "https URL of the hosted spec." },
                     payer: payerProperty,
+                    computeBudget: computeBudgetProperty,
                   },
                 },
               },
@@ -255,6 +267,7 @@ export function openApiDocument(): Record<string, unknown> {
                     spec: { type: "object" },
                     specUri: { type: "string" },
                     payer: payerProperty,
+                    computeBudget: computeBudgetProperty,
                   },
                 },
               },
@@ -308,6 +321,7 @@ export function openApiDocument(): Record<string, unknown> {
                     jobSpecCanonicalJson: { type: "string" },
                     text: { type: "string" },
                     payer: payerProperty,
+                    computeBudget: computeBudgetProperty,
                   },
                 },
               },
