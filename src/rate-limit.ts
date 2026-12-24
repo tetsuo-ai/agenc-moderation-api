@@ -1,33 +1,51 @@
 /**
- * Fixed-window rate limiter: a strict per-IP bound PLUS a GLOBAL ceiling — the
- * real economic bound on the hot moderation key, which signs + pays a mainnet
- * tx on every CLEAN verdict.
+ * Two limits, in two places.
  *
- * Design ported from agenc.ag's `lib/server/rate-limit.ts`, trimmed for this
- * service: when the Upstash REST env vars are set the counters live in shared
- * storage (one INCR+EXPIRE round trip, global across serverless instances);
- * otherwise it degrades to a bounded per-instance in-memory window — weaker
- * but never an unprotected pass. Redis errors fail OPEN to the in-memory
- * fallback (availability over a hard deny) which still bounds abuse.
+ * PER ADDRESS, for every POST, before its body is read. Counted in this
+ * instance's memory, so refusing costs no call to anything. With several
+ * instances an address gets at most its limit from each. One IPv6 customer
+ * holds a whole /64, so a /64 counts as one address. Asking about jobs that do
+ * not exist costs a chain read each, so {@link MISSES_PER_ADDRESS} of them in
+ * a window use up the address's limit as well.
+ *
+ * FOR EVERYONE TOGETHER, only before work that costs more than a read (see
+ * `Lane` in signer.ts). Each lane has a ceiling of its own, and one task or
+ * listing gets at most {@link PER_SUBJECT} places of it in a window. When the
+ * Upstash REST env vars are set these counters live in shared storage and hold
+ * across serverless instances; a ceiling that is reached is remembered until
+ * the window ends, so the store is not asked again.
+ *
+ * When the shared store does not answer, work this service pays for waits (the
+ * signer's money needs the exact count), and all other work goes on under this
+ * instance's own count.
  */
 
 import type { ServiceConfig } from "./config.js";
+import type { Lane } from "./signer.js";
 
 export interface RateDecision {
   allowed: boolean;
   /** Seconds the caller should wait before retrying (when denied). */
   retryAfterSeconds: number;
-  /** Which bound denied: "ip" | "global" | "shared-store-error" | null. */
-  deniedBy: "ip" | "global" | "shared-store-error" | null;
+  /** Which bound denied: "ip" | "subject" | "global" | "shared-store-error" | null. */
+  deniedBy: "ip" | "subject" | "global" | "shared-store-error" | null;
 }
 
+const ALLOWED: RateDecision = { allowed: true, retryAfterSeconds: 0, deniedBy: null };
+
+/** How many tasks or listings that do not exist one address can ask about in a window. */
+export const MISSES_PER_ADDRESS = 5;
+
+/** How much costly work one task or listing can ask for in a window. */
+export const PER_SUBJECT = 10;
+
 /**
- * How the limiter is enforcing right now — surfaced at /v1/info so an operator
- * can SEE whether the global economic ceiling is truly service-wide:
- *  - "shared": Upstash configured — the global bound holds across all instances.
- *  - "per-instance": no Upstash — the global bound is per serverless instance,
- *    so autoscaling multiplies it. Acceptable for single-instance self-host;
- *    NOT acceptable for a hot mainnet signer behind Vercel autoscaling.
+ * How the ceilings are counted right now — surfaced at /v1/info so an operator
+ * can SEE whether they are truly service-wide:
+ *  - "shared": Upstash configured — a ceiling holds across all instances.
+ *  - "per-instance": no Upstash — a ceiling is per serverless instance, so
+ *    autoscaling multiplies it. Fine for a single-instance self-host; provision
+ *    Upstash for a signer that pays for approvals behind Vercel autoscaling.
  */
 export function limiterMode(config: ServiceConfig): "shared" | "per-instance" {
   return config.upstashUrl && config.upstashToken ? "shared" : "per-instance";
@@ -40,32 +58,33 @@ interface WindowEntry {
   resetAt: number;
 }
 
+const MAX_WINDOWS = 100_000;
 const localWindows = new Map<string, WindowEntry>();
 
-function localIncr(key: string, windowMs: number): { count: number; resetAt: number } {
+function localIncr(key: string, windowMs: number): WindowEntry {
   const now = Date.now();
   const existing = localWindows.get(key);
-  if (!existing || existing.resetAt <= now) {
-    const entry = { count: 1, resetAt: now + windowMs };
-    localWindows.set(key, entry);
-    if (localWindows.size > 10_000) {
-      // Bounded memory: drop expired entries when the map grows.
-      for (const [k, v] of localWindows) {
-        if (v.resetAt <= now) localWindows.delete(k);
-      }
-    }
-    return entry;
+  if (existing && existing.resetAt > now) {
+    existing.count += 1;
+    return existing;
   }
-  existing.count += 1;
-  return existing;
+  const entry = { count: 1, resetAt: now + windowMs };
+  localWindows.delete(key);
+  localWindows.set(key, entry);
+  // Bounded memory: the window that was opened first goes first.
+  if (localWindows.size > MAX_WINDOWS) localWindows.delete(localWindows.keys().next().value!);
+  return entry;
+}
+
+function secondsUntil(at: number): number {
+  return Math.max(1, Math.ceil((at - Date.now()) / 1000));
 }
 
 /* ------------------------------ Upstash REST ------------------------------ */
 
 /**
  * One shared-storage INCR with TTL via the Upstash REST pipeline. Returns the
- * post-increment count, or null on any transport/shape error (caller falls
- * back to the in-memory window).
+ * post-increment count, or null on any transport/shape error.
  */
 async function upstashIncr(
   url: string,
@@ -95,13 +114,42 @@ async function upstashIncr(
   }
 }
 
-/* --------------------------------- limiter -------------------------------- */
+/* --------------------------------- limits --------------------------------- */
 
-/** A `null` count signals a configured-shared-store error → caller fails closed. */
-async function consume(
+/** One POST from this address. Nothing but this instance's memory is asked. */
+export function addressLimit(config: ServiceConfig, ip: string): RateDecision {
+  const address = addressKey(ip);
+  const posts = localIncr(`ip:${address}`, config.rateLimitWindowMs);
+  const misses = localWindows.get(`miss:${address}`);
+  const full =
+    posts.count > config.rateLimitPerIp
+      ? posts
+      : misses && misses.count >= MISSES_PER_ADDRESS && misses.resetAt > Date.now()
+        ? misses
+        : null;
+  return full ? { allowed: false, retryAfterSeconds: secondsUntil(full.resetAt), deniedBy: "ip" } : ALLOWED;
+}
+
+/** This address asked about a task or listing that does not exist. */
+export function countMiss(config: ServiceConfig, ip: string): void {
+  localIncr(`miss:${addressKey(ip)}`, config.rateLimitWindowMs);
+}
+
+/** Ceilings known to be reached, by key, until their window ends. */
+const reached = new Map<string, number>();
+
+/** Count one on `key`: null when it is still within `limit`, else when to come back. */
+async function count(
   config: ServiceConfig,
   key: string,
-): Promise<{ count: number; retryAfterSeconds: number } | null> {
+  limit: number,
+  exact: boolean,
+): Promise<{ retryAfterSeconds: number; storeError?: true } | null> {
+  const until = reached.get(key);
+  if (until !== undefined) {
+    if (until > Date.now()) return { retryAfterSeconds: secondsUntil(until) };
+    reached.delete(key);
+  }
   const windowMs = config.rateLimitWindowMs;
   if (config.upstashUrl && config.upstashToken) {
     const bucket = Math.floor(Date.now() / windowMs);
@@ -112,49 +160,38 @@ async function consume(
       windowMs,
     );
     if (shared !== null) {
-      return {
-        count: shared,
-        retryAfterSeconds: Math.max(1, Math.ceil(((bucket + 1) * windowMs - Date.now()) / 1000)),
-      };
+      if (shared <= limit) return null;
+      const endsAt = (bucket + 1) * windowMs;
+      reached.set(key, endsAt);
+      if (reached.size > MAX_WINDOWS) reached.delete(reached.keys().next().value!);
+      return { retryAfterSeconds: secondsUntil(endsAt) };
     }
-    // FAIL CLOSED. When a shared limiter IS configured, losing it means we can
-    // no longer guarantee the service-wide ceiling on the hot signer key — a
-    // silent per-instance fallback would let autoscaling multiply the true
-    // spend rate exactly during a Redis incident. A brief 429 is safer than an
-    // uncapped mainnet-signing key. (Self-host with no Upstash configured never
-    // reaches here — it uses the in-memory window below, which is correct for a
-    // single instance.)
-    return null;
+    if (exact) return { retryAfterSeconds: 2, storeError: true };
   }
-  const entry = localIncr(key, windowMs);
-  return {
-    count: entry.count,
-    retryAfterSeconds: Math.max(1, Math.ceil((entry.resetAt - Date.now()) / 1000)),
-  };
+  const local = localIncr(key, windowMs);
+  return local.count > limit ? { retryAfterSeconds: secondsUntil(local.resetAt) } : null;
 }
 
-/**
- * Consume one request against BOTH the per-IP bound and the global ceiling.
- * Exceeding either denies; a configured-shared-store error also denies
- * (fail-closed) so the hot-key spend bound can't silently weaken.
- */
-export async function rateLimit(config: ServiceConfig, ip: string): Promise<RateDecision> {
-  const perIp = await consume(config, `ip:${ip}`);
-  if (perIp === null) {
-    return { allowed: false, retryAfterSeconds: 2, deniedBy: "shared-store-error" };
+/** A place for one piece of costly work on `subject` (a task or listing) in its lane. */
+export async function laneLimit(config: ServiceConfig, lane: Lane, subject: string): Promise<RateDecision> {
+  const exact = lane === "paid";
+  for (const [key, limit, deniedBy] of [
+    [`${lane}:${subject}`, PER_SUBJECT, "subject"],
+    [lane, config.rateLimitGlobal, "global"],
+  ] as const) {
+    const denied = await count(config, key, limit, exact);
+    if (denied) {
+      return {
+        allowed: false,
+        retryAfterSeconds: denied.retryAfterSeconds,
+        deniedBy: denied.storeError ? "shared-store-error" : deniedBy,
+      };
+    }
   }
-  if (perIp.count > config.rateLimitPerIp) {
-    return { allowed: false, retryAfterSeconds: perIp.retryAfterSeconds, deniedBy: "ip" };
-  }
-  const global = await consume(config, "global");
-  if (global === null) {
-    return { allowed: false, retryAfterSeconds: 2, deniedBy: "shared-store-error" };
-  }
-  if (global.count > config.rateLimitGlobal) {
-    return { allowed: false, retryAfterSeconds: global.retryAfterSeconds, deniedBy: "global" };
-  }
-  return { allowed: true, retryAfterSeconds: 0, deniedBy: null };
+  return ALLOWED;
 }
+
+/* --------------------------------- address -------------------------------- */
 
 /**
  * Client IP for rate-limit bucketing. Prefers PLATFORM-SET, single-value
@@ -162,8 +199,6 @@ export async function rateLimit(config: ServiceConfig, ip: string): Promise<Rate
  * are written by Vercel/the proxy and are not attacker-appendable. Only if
  * neither is present do we parse `x-forwarded-for`, and then the RIGHTMOST hop
  * (the one the trusted proxy added) rather than the spoofable leftmost token.
- * This keeps the per-IP bound meaningful behind the deploy proxy; behind an
- * untrusted network the global ceiling remains the backstop.
  */
 export function clientIp(request: Request): string {
   const platform =
@@ -179,7 +214,21 @@ export function clientIp(request: Request): string {
   return "unknown";
 }
 
+/** What an address is counted as: an IPv4 address itself, an IPv6 address by its /64. */
+export function addressKey(ip: string): string {
+  const v4 = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/i.exec(ip);
+  if (v4) return v4[1]!;
+  if (!ip.includes(":")) return ip;
+  const [head = "", tail] = ip.replace(/^\[|\].*$|%.*$/g, "").toLowerCase().split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const gap = tail === undefined ? 0 : Math.max(0, 8 - left.length - right.length);
+  const groups = [...left, ...Array<string>(gap).fill("0"), ...right];
+  return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, "")).join(":")}::/64`;
+}
+
 /** Test hook. */
 export function __resetRateLimiterForTests(): void {
   localWindows.clear();
+  reached.clear();
 }

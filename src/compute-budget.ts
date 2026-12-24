@@ -37,12 +37,11 @@ function instructions(limit: bigint, price: bigint): Instruction[] {
   return [getSetComputeUnitLimitInstruction(Number(limit)), getSetComputeUnitPriceInstruction(price)];
 }
 
-/** Size the complete unsigned payment before obtaining the blockhash the moderator signs. */
-export async function paymentBudget(
+/** What the complete unsigned payment consumes, measured before the moderator signs. */
+export async function measuredUnits(
   rpc: Rpc<SimulateTransactionApi>,
   build: (prefix: readonly Instruction[]) => TransactionMessage & TransactionMessageWithFeePayer,
-  terms: BudgetTerms,
-) {
+): Promise<bigint> {
   const probe = compileTransaction(setTransactionMessageLifetimeUsingBlockhash({
     blockhash: blockhash("11111111111111111111111111111111"), lastValidBlockHeight: 0n,
   }, build(instructions(MAX_UNITS, 0n))));
@@ -52,6 +51,11 @@ export async function paymentBudget(
   const used = value.unitsConsumed;
   if (value.err !== null || typeof used !== "bigint" || used <= 0n || used > MAX_UNITS)
     throw new ModerationRejectError(503, "The network could not size this approval payment.", { retryable: true });
+  return used;
+}
+
+/** The compute budget for a payment that consumes `used` units, within the caller's terms. */
+export function budgetInstructions(used: bigint, terms: BudgetTerms): Instruction[] {
   const padded = (used * BigInt(100 + MARGIN_PERCENT) + 99n) / 100n;
   const limit = padded < MAX_UNITS ? padded : MAX_UNITS;
   const maxPrice = terms.maximumFee * MICRO_LAMPORTS / limit;

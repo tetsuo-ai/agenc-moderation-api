@@ -174,8 +174,8 @@ const errorShape = {
       type: "string",
       description:
         "Machine-readable code: SPEC_NOT_RETRIEVABLE, MODERATOR_IS_TASK_CREATOR, " +
-        "MODERATOR_IS_LISTING_PROVIDER, PAYER_NOT_TASK_CREATOR, UNSUPPORTED_PROGRAM_REVISION " +
-        "or CRON_SECRET_MISSING.",
+        "MODERATOR_IS_LISTING_PROVIDER, PAYER_NOT_TASK_CREATOR, TASK_NOT_WAITING, " +
+        "LISTING_RETIRED, UNSUPPORTED_PROGRAM_REVISION or CRON_SECRET_MISSING.",
     },
     retryable: { type: "boolean" },
     retryAfterSeconds: { type: "integer" },
@@ -229,7 +229,10 @@ export function openApiDocument(): Record<string, unknown> {
             "400": { description: "Malformed request.", content: { "application/json": { schema: errorShape } } },
             "402": payerRequiredResponse,
             "404": { description: "Listing not found on-chain.", content: { "application/json": { schema: errorShape } } },
-            "409": { description: specNotRetrievableDescription, content: { "application/json": { schema: errorShape } } },
+            "409": {
+              description: `LISTING_RETIRED: nobody can hire this listing again; or ${specNotRetrievableDescription}`,
+              content: { "application/json": { schema: errorShape } },
+            },
             "422": {
               description:
                 "Spec does not hash to the on-chain spec_hash; or MODERATOR_IS_LISTING_PROVIDER: " +
@@ -279,7 +282,9 @@ export function openApiDocument(): Record<string, unknown> {
             "402": payerRequiredResponse,
             "404": { description: "Task not found on-chain.", content: { "application/json": { schema: errorShape } } },
             "409": {
-              description: `No job spec pinned and none provided; or ${specNotRetrievableDescription}`,
+              description:
+                "No job spec pinned and none provided; or TASK_NOT_WAITING: the task was taken, " +
+                `finished or cancelled; or ${specNotRetrievableDescription}`,
               content: { "application/json": { schema: errorShape } },
             },
             "422": {

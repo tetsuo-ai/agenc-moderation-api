@@ -3,7 +3,7 @@
  * the hosted deployment runs. `npx @tetsuo-ai/agenc-moderation-api` or
  * `docker run` (see README) boots this.
  */
-import { createServer } from "node:http";
+import { createServer, type Server } from "node:http";
 import { nodeRequestToWeb, writeWebResponse } from "./node-adapter.js";
 import { createModerationApi } from "./router.js";
 import { loadConfig } from "./config.js";
@@ -15,7 +15,7 @@ import { startHeartbeatTimer } from "./heartbeat.js";
 import { SIGNING_SURFACE_REVISION } from "./revision.js";
 import { urlOrigin } from "./redact.js";
 
-export async function startServer(port = Number(process.env.PORT ?? 8787)): Promise<void> {
+export async function startServer(port = Number(process.env.PORT ?? 8787)): Promise<Server> {
   const handler = createModerationApi();
   const config = loadConfig();
 
@@ -27,13 +27,14 @@ export async function startServer(port = Number(process.env.PORT ?? 8787)): Prom
     /* verdict-only */
   }
 
-  const server = createServer((req, res) => {
-    handler(nodeRequestToWeb(req))
-      .then((response) => writeWebResponse(res, response))
-      .catch(() => {
-        res.statusCode = 500;
-        res.end('{"ok":false,"error":"internal error"}');
-      });
+  const server = createServer(async (req, res) => {
+    try {
+      await writeWebResponse(res, await handler(nodeRequestToWeb(req)));
+    } catch {
+      // Also a request that is no valid URL (its Host header): answered, never thrown.
+      if (!res.headersSent) res.statusCode = 500;
+      res.end('{"ok":false,"error":"internal error"}');
+    }
   });
 
   await new Promise<void>((resolve) => server.listen(port, resolve));
@@ -54,4 +55,5 @@ export async function startServer(port = Number(process.env.PORT ?? 8787)): Prom
   } else {
     console.log(`[${SERVICE_NAME}] heartbeat: off`);
   }
+  return server;
 }

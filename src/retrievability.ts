@@ -36,6 +36,7 @@ import { values } from "@tetsuo-ai/marketplace-sdk";
 import { fetchJobSpecBody } from "./ssrf-fetch.js";
 import { SpecNotRetrievableError } from "./errors.js";
 import { SERVICE_VERSION } from "./version.js";
+import type { Recent } from "./recent.js";
 
 /** The official marketplace job-spec registry (operator-overridable). */
 export const DEFAULT_JOB_SPEC_REGISTRY_URL = "https://marketplace.agenc.tech";
@@ -62,6 +63,10 @@ export interface RetrievabilityDeps {
   fetchImpl?: typeof fetch;
   /** Used for caller/on-chain URIs (untrusted → SSRF-guarded by default). */
   fetchSpecBody?: (uri: string) => Promise<{ text: string; sha256: string }>;
+  /** What the registry said about a hash a moment ago (null: it serves the spec). */
+  registry?: Recent<string | null>;
+  /** Called before a caller's URI is fetched or anything is written to the registry. */
+  beforeWork?: () => Promise<void>;
 }
 
 /** Unwrap a job-spec envelope to its payload; a bare payload passes through. */
@@ -183,6 +188,21 @@ async function contentMatchesHash(text: string, target: string): Promise<boolean
   } catch {
     return false;
   }
+}
+
+/**
+ * The text the registry serves at one of its own addresses. The base is the
+ * operator's, so this needs neither the guard for strangers' hosts nor one of
+ * its few slots. @throws when there is none or it cannot be read.
+ */
+export async function readRegistryObject(objectUrl: string): Promise<string> {
+  const response = await fetch(objectUrl, {
+    redirect: "manual",
+    headers: { accept: "application/json" },
+    signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
+  });
+  if (response.status !== 200) throw new Error(`the registry answered ${response.status}`);
+  return readRegistryBody(response);
 }
 
 /** Structural check: can this signer sign off-chain (upload-ticket) messages? */
@@ -408,6 +428,28 @@ export interface EnsureSpecRetrievableParams {
   what: string;
 }
 
+/** Null when the registry serves content that hashes to `target`, else why not. */
+async function missingAtRegistry(
+  objectUrl: string,
+  target: string,
+  fetchImpl: typeof fetch,
+): Promise<string | null> {
+  try {
+    const response = await fetchImpl(objectUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
+    });
+    if (response.status !== 200) return `registry GET returned ${response.status}`;
+    return (await contentMatchesHash(await readRegistryBody(response), target))
+      ? null
+      : "the registry object exists but does not hash-match the spec";
+  } catch {
+    return "registry GET failed";
+  }
+}
+
 /**
  * Establish that the exact content behind `targetHashHex` is retrievable,
  * pinning it to the registry when the caller gave us the bytes and nothing
@@ -431,24 +473,11 @@ export async function ensureSpecRetrievable(
 
   // 1. Already retrievable at the registry.
   const objectUrl = jobSpecRegistryObjectUrl(params.registryUrl, target);
-  try {
-    const response = await fetchImpl(objectUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
-    });
-    if (response.status === 200) {
-      if (await contentMatchesHash(await readRegistryBody(response), target)) {
-        return { retrievable: true, pinned: false, specRegistryUri: objectUrl };
-      }
-      failures.push("the registry object exists but does not hash-match the spec");
-    } else {
-      failures.push(`registry GET returned ${response.status}`);
-    }
-  } catch {
-    failures.push("registry GET failed");
-  }
+  const ask = () => missingAtRegistry(objectUrl, target, fetchImpl);
+  const missing = await (deps.registry ? deps.registry.get(target, ask) : ask());
+  if (missing === null) return { retrievable: true, pinned: false, specRegistryUri: objectUrl };
+  failures.push(missing);
+  await deps.beforeWork?.();
 
   // 2. Retrievable at the caller's (or on-chain) https URI — untrusted input,
   //    fetched through the SSRF guard.

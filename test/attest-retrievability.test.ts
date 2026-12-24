@@ -71,13 +71,30 @@ vi.mock("@tetsuo-ai/marketplace-sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@tetsuo-ai/marketplace-sdk")>();
   return {
     ...actual,
-    fetchMaybeTask: async () => ({ exists: true, data: state.taskData }),
+    fetchMaybeTask: async () => ({
+      exists: true,
+      programAddress: actual.AGENC_COORDINATION_PROGRAM_ADDRESS,
+      data: {
+        discriminator: actual.getTaskDiscriminatorBytes(),
+        status: actual.TaskStatus.Open,
+        currentWorkers: 0,
+        completions: 0,
+        createdAt: BigInt(Math.floor(Date.now() / 1000)),
+        ...state.taskData,
+      },
+    }),
     fetchMaybeHireRecord: async () =>
       state.hireRecordData
         ? { exists: true, data: state.hireRecordData }
         : { exists: false },
     fetchMaybeServiceListing: async () =>
-      state.listingData ? { exists: true, data: state.listingData } : { exists: false },
+      state.listingData
+        ? {
+            exists: true,
+            programAddress: actual.AGENC_COORDINATION_PROGRAM_ADDRESS,
+            data: { discriminator: actual.getServiceListingDiscriminatorBytes(), ...state.listingData },
+          }
+        : { exists: false },
     fetchMaybeModerationConfig: async () => ({
       exists: true,
       data: { moderationAuthority: state.moderatorAddress },

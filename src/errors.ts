@@ -47,3 +47,14 @@ export class SpecNotRetrievableError extends ModerationRejectError {
     this.name = "SpecNotRetrievableError";
   }
 }
+
+/** Thrown when a limit is reached (callers → 429 with `Retry-After`). */
+export class LimitReachedError extends ModerationRejectError {
+  constructor(
+    message: string,
+    public readonly retryAfterSeconds: number,
+  ) {
+    super(429, message, { retryable: true });
+    this.name = "LimitReachedError";
+  }
+}
