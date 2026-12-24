@@ -1,6 +1,7 @@
 /**
- * Vercel function entry (@vercel/node). Every path is routed here (vercel.json);
- * the router dispatches on the real pathname. Uses the Node req/res signature
+ * Vercel function entry (@vercel/node). Every endpoint is routed here
+ * (vercel.json lists them, and the edge answers 404 for any other path); the
+ * router dispatches on the real pathname. Uses the Node req/res signature
  * (via the shared node-adapter) for unambiguous @vercel/node compatibility.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";

@@ -1,11 +1,17 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "buildCommand": "mkdir -p public && printf '{\"service\":\"agenc-moderation-api\",\"see\":\"/v1/info\"}' > public/index.json",
+  "buildCommand": "mkdir -p public && printf '{\"service\":\"agenc-moderation-api\",\"see\":\"/v1/info\"}' > public/index.json && printf '{\"ok\":false,\"error\":\"Unknown path. See GET /v1/info for the endpoint list.\",\"reasons\":[]}' > public/404.html",
   "outputDirectory": "public",
   "functions": {
     "api/index.ts": { "maxDuration": 120, "memory": 1024 }
   },
-  "rewrites": [{ "source": "/(.*)", "destination": "/api/index" }],
+  "rewrites": [
+    { "source": "/", "destination": "/api/index" },
+    {
+      "source": "/((?:v1/(?:info|health|policy|cron/heartbeat|moderation/(?:tasks|listings))|openapi\\.json|api/task-moderation/attest)/*)",
+      "destination": "/api/index"
+    }
+  ],
   "crons": [{ "path": "/v1/cron/heartbeat", "schedule": "17 6 * * *" }]
 }

@@ -34,12 +34,13 @@ export interface ServiceConfig {
    * NOT kit-entitlement gating — any key holder is a first-class caller.
    */
   apiKeys: string[];
-  /** Per-IP requests per window for POST endpoints. */
+  /** POSTs per window from one address (an IPv6 /64 counts as one). */
   rateLimitPerIp: number;
   /**
-   * GLOBAL POST ceiling per window across all callers. With `requesterPays`
-   * off it is the economic bound on the hot signer key (each CLEAN attest then
-   * signs + pays a mainnet tx); with it on it bounds registry writes and load.
+   * The ceiling per window across all callers, for each lane of costly work
+   * (`Lane` in signer.ts). With `requesterPays` off it is the economic bound on
+   * the hot signer key (each CLEAN attest then signs + pays a mainnet tx); with
+   * it on it bounds registry writes, URI fetches and unnamed texts.
    */
   rateLimitGlobal: number;
   /** Rate-limit window in milliseconds. */

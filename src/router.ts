@@ -27,10 +27,18 @@
  *        doing anything unless HEARTBEAT_ENABLED is on.
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { isAddress } from "@solana/kit";
 import { normalizeTaskModerationInput } from "@tetsuo-ai/marketplace-moderation";
 import { loadConfig, type ServiceConfig } from "./config.js";
-import { clientIp, limiterMode, rateLimit } from "./rate-limit.js";
+import {
+  addressLimit,
+  clientIp,
+  countMiss,
+  laneLimit,
+  limiterMode,
+  type RateDecision,
+} from "./rate-limit.js";
 import { MAX_BODY_BYTES } from "./limits.js";
 import {
   attestListing,
@@ -49,8 +57,9 @@ import { SERVICE_NAME, SERVICE_VERSION } from "./version.js";
 import { HEARTBEAT_INTERVAL_SECONDS, runModerationHeartbeat } from "./heartbeat.js";
 import { SIGNING_SURFACE_REVISION } from "./revision.js";
 import { redactSecrets } from "./redact.js";
+import { LimitReachedError } from "./errors.js";
+import { Recent, RecentReads } from "./recent.js";
 
-const PDA_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
 
 const CORS_HEADERS: Record<string, string> = {
@@ -77,7 +86,7 @@ function errorJson(status: number, message: string, extra?: Record<string, unkno
   return json({ ok: false, error: redactSecrets(message), reasons: [], ...extra }, status);
 }
 
-async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+async function readBody(request: Request): Promise<string> {
   // Reject before buffering when the declared size is over the cap. The Node
   // self-host adapter additionally hard-caps the stream (byteCap), so a lying
   // or absent Content-Length cannot OOM the process; here we also re-check the
@@ -97,6 +106,10 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) {
     throw new ModerationRejectError(413, "Request body too large.");
   }
+  return raw;
+}
+
+function parseBody(raw: string): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -128,6 +141,9 @@ function attestErrorResponse(error: unknown): Response {
     // Fail-closed retrievability refusal — retryable once the spec is hosted.
     return errorJson(error.httpStatus, error.message, { code: error.code, retryable: true });
   }
+  if (error instanceof LimitReachedError) {
+    return tooMany(error.message, error.retryAfterSeconds);
+  }
   if (error instanceof ModerationRejectError) {
     // Coded refusals (revision 9 program rules, the revision gate) carry their
     // machine-readable reason, and say when a retry can succeed.
@@ -141,8 +157,22 @@ function attestErrorResponse(error: unknown): Response {
   });
 }
 
-/** POST gate: API key (when configured) then rate limit. Returns a Response to short-circuit, or null to proceed. */
-async function gatePost(config: ServiceConfig, request: Request): Promise<Response | null> {
+function tooMany(message: string, retryAfterSeconds: number): Response {
+  return json({ ok: false, error: message, reasons: [], retryAfterSeconds }, 429, {
+    "retry-after": String(retryAfterSeconds),
+  });
+}
+
+const LIMIT_WORDS: Record<NonNullable<RateDecision["deniedBy"]>, string> = {
+  ip: "Too many requests from this address. Retry shortly.",
+  subject: "Too many different requests for this task or listing. Retry shortly.",
+  global: "The service-wide attestation ceiling for this window is exhausted. Retry shortly.",
+  "shared-store-error":
+    "Rate-limit store temporarily unavailable; requests are paused to protect the signer. Retry shortly.",
+};
+
+/** POST gate: API key (when configured) then the address's own limit. Returns a Response to short-circuit, or null to proceed. */
+function gatePost(config: ServiceConfig, request: Request): Response | null {
   if (config.apiKeys.length > 0) {
     const header = request.headers.get("authorization") ?? "";
     const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
@@ -150,27 +180,19 @@ async function gatePost(config: ServiceConfig, request: Request): Promise<Respon
       return errorJson(401, "This deployment requires an API key (Authorization: Bearer <key>).");
     }
   }
-  const decision = await rateLimit(config, clientIp(request));
-  if (!decision.allowed) {
-    const message =
-      decision.deniedBy === "global"
-        ? "The service-wide attestation ceiling for this window is exhausted. Retry shortly."
-        : decision.deniedBy === "shared-store-error"
-          ? "Rate-limit store temporarily unavailable; requests are paused to protect the signer. Retry shortly."
-          : "Too many requests from this address. Retry shortly.";
-    return json(
-      { ok: false, error: message, reasons: [], retryAfterSeconds: decision.retryAfterSeconds },
-      429,
-      { "retry-after": String(decision.retryAfterSeconds) },
-    );
-  }
-  return null;
+  const { deniedBy, retryAfterSeconds } = addressLimit(config, clientIp(request));
+  return deniedBy ? tooMany(LIMIT_WORDS[deniedBy], retryAfterSeconds) : null;
 }
 
 /* ------------------------------- handlers -------------------------------- */
 
-function attestDeps(config: ServiceConfig): AttestDeps {
+function attestDeps(config: ServiceConfig, recent: RecentReads, ip: string): AttestDeps {
   return {
+    recent,
+    admit: async (lane, subject) => {
+      const { deniedBy, retryAfterSeconds } = await laneLimit(config, lane, subject, ip);
+      if (deniedBy) throw new LimitReachedError(LIMIT_WORDS[deniedBy], retryAfterSeconds);
+    },
     rpcUrl: config.rpcUrl,
     attestationTtlSeconds: config.attestationTtlSeconds,
     jobSpecRegistryUrl: config.jobSpecRegistryUrl,
@@ -189,33 +211,34 @@ function payerField(body: Record<string, unknown>): string | undefined {
   return typeof body.payer === "string" ? body.payer : "";
 }
 
-async function handleListings(config: ServiceConfig, request: Request): Promise<Response> {
-  const body = await readJsonBody(request);
+type Answer = Record<string, unknown>;
+type PostHandler = (deps: AttestDeps, body: Record<string, unknown>) => Promise<Answer>;
+
+const handleListings: PostHandler = async (deps, body) => {
   const listing = optionalString(body.listing) ?? optionalString(body.listingPda);
-  if (!listing || !PDA_RE.test(listing)) {
-    return errorJson(400, "Provide a valid listing PDA (listing).");
+  if (!listing || !isAddress(listing)) {
+    throw new ModerationRejectError(400, "Provide a valid listing PDA (listing).");
   }
-  const result = await attestListing(attestDeps(config), {
+  const result = await attestListing(deps, {
     listing,
     spec: optionalObject(body.spec),
     specUri: optionalString(body.specUri),
     payer: payerField(body),
     computeBudget: body.computeBudget,
   });
-  return json({ ok: true, attested: result.attestation !== null, ...result });
-}
+  return { ok: true, attested: result.attestation !== null, ...result };
+};
 
-async function handleTasks(config: ServiceConfig, request: Request): Promise<Response> {
-  const body = await readJsonBody(request);
+const handleTasks: PostHandler = async (deps, body) => {
   const task = optionalString(body.task) ?? optionalString(body.taskPda);
-  if (!task || !PDA_RE.test(task)) {
-    return errorJson(400, "Provide a valid task PDA (task).");
+  if (!task || !isAddress(task)) {
+    throw new ModerationRejectError(400, "Provide a valid task PDA (task).");
   }
   const jobSpecHash = optionalString(body.jobSpecHash)?.toLowerCase();
   if (jobSpecHash && !HASH_RE.test(jobSpecHash)) {
-    return errorJson(400, "jobSpecHash must be 64 hex chars.");
+    throw new ModerationRejectError(400, "jobSpecHash must be 64 hex chars.");
   }
-  const result = await attestTask(attestDeps(config), {
+  const result = await attestTask(deps, {
     task,
     jobSpecHash,
     spec: optionalObject(body.spec),
@@ -223,8 +246,8 @@ async function handleTasks(config: ServiceConfig, request: Request): Promise<Res
     payer: payerField(body),
     computeBudget: body.computeBudget,
   });
-  return json({ ok: true, attested: result.attestation !== null, ...result });
-}
+  return { ok: true, attested: result.attestation !== null, ...result };
+};
 
 /**
  * Compatibility endpoint for existing callers of the kit backend's
@@ -242,12 +265,13 @@ async function handleTasks(config: ServiceConfig, request: Request): Promise<Res
  * `moderator` when the caller named a `payer` (the approval is then the
  * caller's to sign and send, so `attested` is false and `txSignature` null).
  */
-async function handleCompatAttest(config: ServiceConfig, request: Request): Promise<Response> {
-  const body = await readJsonBody(request);
+const handleCompatAttest: PostHandler = async (deps, body) => {
   const task = optionalString(body.taskPda) ?? optionalString(body.task);
   const jobSpecHash = optionalString(body.jobSpecHash)?.toLowerCase();
-  if (!task || !PDA_RE.test(task)) return errorJson(400, "Invalid taskPda.");
-  if (!jobSpecHash || !HASH_RE.test(jobSpecHash)) return errorJson(400, "Invalid jobSpecHash.");
+  if (!task || !isAddress(task)) throw new ModerationRejectError(400, "Invalid taskPda.");
+  if (!jobSpecHash || !HASH_RE.test(jobSpecHash)) {
+    throw new ModerationRejectError(400, "Invalid jobSpecHash.");
+  }
 
   const text = optionalString(body.text) ?? optionalString(body.jobSpecCanonicalJson);
   const jobSpecObject = optionalObject(body.jobSpec) ?? optionalObject(body.spec);
@@ -266,10 +290,10 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
     try {
       parsed = JSON.parse(text);
     } catch {
-      return errorJson(422, "Spec text is not valid JSON.");
+      throw new ModerationRejectError(422, "Spec text is not valid JSON.");
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return errorJson(422, "Spec text must be a JSON object.");
+      throw new ModerationRejectError(422, "Spec text must be a JSON object.");
     }
     spec = parsed as Record<string, unknown>;
     rawText = text;
@@ -285,7 +309,7 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
     spec = jobSpecObject;
   }
   if (!spec) {
-    return errorJson(400, "Provide the spec inline (jobSpec) or as text.");
+    throw new ModerationRejectError(400, "Provide the spec inline (jobSpec) or as text.");
   }
 
   // store-core's remote attestor also sends `jobSpecUri` (the hosted copy of
@@ -293,7 +317,7 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
   // truth for what gets scanned), but the URI feeds the retrievability gate's
   // candidate list — a spec hosted there passes without being force-routed
   // through the registry pin path.
-  const result = await attestTask(attestDeps(config), {
+  const result = await attestTask(deps, {
     task,
     jobSpecHash,
     spec,
@@ -302,7 +326,7 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
     payer: payerField(body),
     computeBudget: body.computeBudget,
   });
-  return json({
+  return {
     ok: true,
     attested: result.attestation !== null,
     moderation: {
@@ -324,8 +348,14 @@ async function handleCompatAttest(config: ServiceConfig, request: Request): Prom
         }
       : {}),
     ...(result.payment ? { moderator: result.moderator, payment: result.payment } : {}),
-  });
-}
+  };
+};
+
+const POST_HANDLERS: Record<string, PostHandler> = {
+  "/v1/moderation/listings": handleListings,
+  "/v1/moderation/tasks": handleTasks,
+  "/api/task-moderation/attest": handleCompatAttest,
+};
 
 /** Constant-time comparison of two strings (false when the lengths differ). */
 function sameSecret(given: string, expected: string): boolean {
@@ -372,7 +402,18 @@ async function handleHeartbeatCron(config: ServiceConfig, request: Request): Pro
   }
 }
 
-async function handleInfo(config: ServiceConfig): Promise<Response> {
+/**
+ * How long the edge may answer for this service. Only for the plain address:
+ * a query string would make every spelling an answer of its own to keep.
+ */
+const FIXED = "public, max-age=300, s-maxage=86400";
+const IDENTITY = "public, max-age=0, s-maxage=60, stale-while-revalidate=600";
+
+function kept(url: URL, cacheControl: string): Record<string, string> {
+  return { "cache-control": url.search ? "no-store" : cacheControl };
+}
+
+async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
   let signerAddress: string | null = null;
   let signerConfigured = false;
   try {
@@ -426,7 +467,7 @@ async function handleInfo(config: ServiceConfig): Promise<Response> {
       "GET /openapi.json",
       "GET /v1/cron/heartbeat",
     ],
-  });
+  }, 200, kept(url, IDENTITY));
 }
 
 /* --------------------------------- router -------------------------------- */
@@ -435,6 +476,12 @@ export type FetchHandler = (request: Request) => Promise<Response>;
 
 /** Build the service's fetch handler. `configOverride` is a test seam. */
 export function createModerationApi(configOverride?: Partial<ServiceConfig>): FetchHandler {
+  // One set of recent reads per RPC endpoint: an operator changes it with a restart, a test at will.
+  let recent: { rpcUrl: string; reads: RecentReads } | null = null;
+  // A request that was answered a moment ago gets the same answer. Short,
+  // because a prepared approval has to land within about a minute.
+  const answers = new Recent<Answer>(500, 15_000, 0, 120_000);
+
   return async function handle(request: Request): Promise<Response> {
     const config: ServiceConfig = { ...loadConfig(), ...configOverride };
     const url = new URL(request.url);
@@ -447,34 +494,44 @@ export function createModerationApi(configOverride?: Partial<ServiceConfig>): Fe
     try {
       if (request.method === "GET") {
         if (path === "/v1/health") return json({ ok: true });
-        if (path === "/v1/info") return handleInfo(config);
+        if (path === "/v1/info") return handleInfo(config, url);
         if (path === "/v1/policy") {
           return new Response(new Uint8Array(moderationPolicyBytes()), {
             status: 200,
             headers: {
               "content-type": "text/markdown; charset=utf-8",
-              "cache-control": "public, max-age=300",
+              ...kept(url, FIXED),
               ...CORS_HEADERS,
             },
           });
         }
-        if (path === "/openapi.json") return json(openApiDocument());
+        if (path === "/openapi.json") return json(openApiDocument(), 200, kept(url, FIXED));
         if (path === "/v1/cron/heartbeat") return await handleHeartbeatCron(config, request);
-        if (path === "/" ) return handleInfo(config);
+        if (path === "/") return handleInfo(config, url);
         return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
       }
 
       if (request.method === "POST") {
-        const gate = await gatePost(config, request);
+        const handler = Object.hasOwn(POST_HANDLERS, path) ? POST_HANDLERS[path] : undefined;
+        if (!handler) {
+          return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
+        }
+        const gate = gatePost(config, request);
         if (gate) return gate;
-        if (path === "/v1/moderation/listings") return await handleListings(config, request);
-        if (path === "/v1/moderation/tasks") return await handleTasks(config, request);
-        if (path === "/api/task-moderation/attest") return await handleCompatAttest(config, request);
-        return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
+        const raw = await readBody(request);
+        if (recent?.rpcUrl !== config.rpcUrl) {
+          recent = { rpcUrl: config.rpcUrl, reads: new RecentReads(config.rpcUrl) };
+        }
+        const deps = attestDeps(config, recent.reads, clientIp(request));
+        const key = createHash("sha256").update(`${path}\n${raw}`).digest("hex");
+        return json(await answers.get(key, async () => handler(deps, parseBody(raw))));
       }
 
       return errorJson(405, "Method not allowed.");
     } catch (error) {
+      if (error instanceof ModerationRejectError && error.httpStatus === 404) {
+        countMiss(config, clientIp(request));
+      }
       return attestErrorResponse(error);
     }
   };

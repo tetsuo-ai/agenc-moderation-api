@@ -149,13 +149,32 @@ vi.mock("@tetsuo-ai/marketplace-sdk", async (importOriginal) => {
       state.events.push("readTask");
       return {
         exists: true,
-        data: { description: new Uint8Array(64), creator: state.taskCreator },
+        programAddress: actual.AGENC_COORDINATION_PROGRAM_ADDRESS,
+        data: {
+          discriminator: actual.getTaskDiscriminatorBytes(),
+          description: new Uint8Array(64),
+          creator: state.taskCreator,
+          status: actual.TaskStatus.Open,
+          currentWorkers: 0,
+          completions: 0,
+          createdAt: BigInt(Math.floor(Date.now() / 1000)),
+        },
       };
     },
     fetchMaybeHireRecord: async () => ({ exists: false }),
     fetchMaybeServiceListing: async () => {
       state.events.push("readListing");
-      return state.listingData ? { exists: true, data: state.listingData } : { exists: false };
+      return state.listingData
+        ? {
+            exists: true,
+            programAddress: actual.AGENC_COORDINATION_PROGRAM_ADDRESS,
+            data: {
+              discriminator: actual.getServiceListingDiscriminatorBytes(),
+              state: actual.ListingState.Active,
+              ...state.listingData,
+            },
+          }
+        : { exists: false };
     },
     fetchMaybeModerationConfig: async () => ({
       exists: true,
@@ -1074,8 +1093,10 @@ describe("over HTTP", () => {
     expect(stranger.status).toBe(422);
     expect(((await stranger.json()) as Record<string, unknown>).code).toBe("PAYER_NOT_TASK_CREATOR");
 
+    // A new instance each time: one remembers a task for a few seconds.
+    const fresh = () => createModerationApi({ jobSpecRegistryUrl: REGISTRY, jobSpecRegistryToken: null });
     state.taskCreator = state.moderatorAddress;
-    const own = await handler(
+    const own = await fresh()(
       post("/api/task-moderation/attest", { taskPda: TASK, jobSpecHash: target.hex, jobSpec: PAYLOAD, payer: PAYER }),
     );
     expect(own.status).toBe(422);
@@ -1083,7 +1104,7 @@ describe("over HTTP", () => {
 
     state.taskCreator = PAYER;
     state.surfaceRevision = 8;
-    const switching = await handler(
+    const switching = await fresh()(
       post("/v1/moderation/tasks", { task: TASK, jobSpecHash: target.hex, spec: PAYLOAD, payer: PAYER }),
     );
     expect(switching.status).toBe(503);

@@ -39,6 +39,10 @@ export function nodeRequestToWeb(req: IncomingMessage, maxBytes = MAX_BODY_BYTES
     if (typeof value === "string") headers.set(key, value);
     else if (Array.isArray(value)) headers.set(key, value.join(", "));
   }
+  // Without a proxy in front, the connection itself says who is asking.
+  if (!["x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"].some((name) => headers.has(name))) {
+    if (req.socket?.remoteAddress) headers.set("x-real-ip", req.socket.remoteAddress);
+  }
   const method = req.method ?? "GET";
   const init: RequestInit & { duplex?: "half" } = { method, headers };
   if (method !== "GET" && method !== "HEAD") {

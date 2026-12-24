@@ -36,7 +36,7 @@ GET  https://attest.agenc.ag/v1/info
 GET  https://attest.agenc.ag/openapi.json
 ```
 
-Open + rate-limited (per-IP and a service-wide ceiling).
+Open + rate-limited (see [Limits](#limits)).
 
 ### Who pays for an approval
 
@@ -118,18 +118,54 @@ Each answer carries a `code`.
 | 422 | `MODERATOR_IS_TASK_CREATOR` | This service's signer created the task. A creator cannot moderate its own task (program error 6432). |
 | 422 | `MODERATOR_IS_LISTING_PROVIDER` | This service's signer is the listing's provider. A provider cannot moderate its own listing (6434). |
 | 422 | `PAYER_NOT_TASK_CREATOR` | The `payer` for a task is not its creator. For a task, only its creator can be `payer` (6433). |
+| 409 | `TASK_NOT_WAITING` | The task was taken, finished or cancelled. The program no longer takes a job spec for it, so an approval would have no use. |
+| 409 | `LISTING_RETIRED` | The listing is retired. Nobody can hire it again. |
 | 503 | `UNSUPPORTED_PROGRAM_REVISION` | The program is not stamped revision 9. Nothing was signed. `retryable` is `true`. |
 
 ### Program revision
 
 This build signs for revision 9 of the program only (`GET /v1/info` →
 `signingRevision`). Before it signs, it reads the program's revision stamp
-(`ProtocolConfig.surface_revision`). On any other stamp it answers 503
+(`ProtocolConfig.surface_revision`, at most ten seconds ago). On any other stamp it answers 503
 `UNSUPPORTED_PROGRAM_REVISION` and signs nothing. The two revisions do not
 mix: the revision 9 task approval sent to a revision 8 program would make
 this service's signer pay the deposit, and the revision 8 approval fails on a
 revision 9 program. Switch a deployment to this build after the revision 9
 stamp and before the protocol is unpaused.
+
+### Limits
+
+A request passes these steps in order, and each costs more than the one
+before it.
+
+1. **The address.** `RATE_LIMIT_PER_IP` POSTs per window, counted in the
+   instance's memory before the body is read. An IPv6 `/64` counts as one
+   address. Asking about five jobs that do not exist uses the window up too.
+   Refused with 429 and `Retry-After`.
+2. **The form.** Size, JSON, addresses, the payer, the budget, and that an
+   inline spec hashes to `jobSpecHash`. No network is needed for any of it.
+3. **The answer from memory.** The same request within 15 seconds gets the
+   same answer, also while the first one is still being worked out.
+4. **The job.** The task or listing has to exist and take an approval. Reads
+   for many jobs go out together, up to 100 in one RPC call and ten calls a
+   second per instance. An instance that is asked about more than 50 different
+   jobs in ten seconds compares them with one list of all open tasks (or all
+   listings), which it reads every five seconds (`getProgramAccounts`). A job
+   made since then gets 404 with `retryable` and is found a moment later.
+5. **The ceiling for everyone**, `RATE_LIMIT_GLOBAL` per window, only for work
+   that costs more than a read: fetching a caller's URI, writing to the
+   registry, preparing an approval for a text the chain does not name, or an
+   approval this service pays for. There is one ceiling for each of these
+   kinds of job, so one that is used up does not hold up the others:
+   - jobs whose text the chain names (a hired task, a request posted with the
+     hash in its description, a listing). When the registry already serves the
+     text, they need none of this work and no ceiling applies to them;
+   - tasks made within the last hour that name no text;
+   - all other tasks;
+   - approvals this service pays for (`REQUESTER_PAYS=false`).
+
+   One address gets at most `RATE_LIMIT_PER_IP` places of a ceiling per window,
+   counted across instances, and one task or listing at most 10.
 
 ### Attest a task job spec (pre-pin — the external-marketplace flow)
 
@@ -359,14 +395,15 @@ Re-registering later re-inits a fresh entry.
   history if avoidable.
 - The service **never logs the key** and only ever signs
   `record_task_moderation` / `record_listing_moderation` with it.
-- Bound abuse: keep the rate limits on (they cap how fast anyone can drain the
-  key's fee balance). **On serverless (Vercel), provision Upstash
-  (`KV_REST_API_URL`/`KV_REST_API_TOKEN`)** — the global ceiling is only truly
-  service-wide with a shared store, and the limiter now **fails closed** (429s
-  briefly) if a configured store is unreachable rather than silently degrading
-  to a per-instance count that autoscaling would multiply. `GET /v1/info`
-  reports the active mode (`rateLimit.mode`: `shared` vs `per-instance`).
-  Single-instance self-host (docker/npx) is fine on the in-memory limiter.
+- Bound abuse: keep the [limits](#limits) on. With `REQUESTER_PAYS=false` the
+  ceiling caps how fast anyone can drain the key's fee balance. **On serverless
+  (Vercel), provision Upstash (`KV_REST_API_URL`/`KV_REST_API_TOKEN`)** — a
+  ceiling is only truly service-wide with a shared store. If a configured store
+  is unreachable, approvals this service pays for **wait** (429s briefly), and
+  everything the caller pays for goes on under each instance's own count.
+  `GET /v1/info` reports the active mode (`rateLimit.mode`: `shared` vs
+  `per-instance`). Single-instance self-host (docker/npx) is fine on the
+  in-memory limiter.
 - Fund the signer wallet with only a **small, bounded** SOL balance — it is the
   ultimate cap: even if every other layer were bypassed, the key can spend no
   more than it holds. Top it up deliberately, not with a large float.

@@ -254,7 +254,7 @@ describe("gates", () => {
     expect(allowed.status).toBe(422);
   });
 
-  it("rate limits per IP and globally", async () => {
+  it("rate limits per IP, and nobody else for it", async () => {
     const handler = createModerationApi({
       rateLimitPerIp: 2,
       rateLimitGlobal: 3,
@@ -272,13 +272,11 @@ describe("gates", () => {
     const third = await handler(req("203.0.113.7"));
     expect(third.status).toBe(429);
 
-    // A different IP is bounded by the GLOBAL ceiling (3rd global consume).
-    const other = await handler(req("198.51.100.9"));
-    expect(other.status).toBe(200);
-    const globalDenied = await handler(req("198.51.100.10"));
-    expect(globalDenied.status).toBe(429);
-    const body = (await globalDenied.json()) as Record<string, unknown>;
-    expect(body.error).toContain("service-wide");
+    const body = (await third.json()) as Record<string, unknown>;
+    expect(body.error).toContain("this address");
+
+    // A verdict alone costs nothing worth a ceiling for everyone (request-cost.test.ts).
+    for (let i = 9; i < 20; i += 1) expect((await handler(req(`198.51.100.${i}`))).status).toBe(200);
   });
 });
 
