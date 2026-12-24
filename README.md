@@ -140,28 +140,35 @@ before it.
 
 1. **The address.** `RATE_LIMIT_PER_IP` POSTs per window, counted in the
    instance's memory before the body is read. An IPv6 `/64` counts as one
-   address. Asking about five jobs that do not exist uses the window up too.
-   Refused with 429 and `Retry-After`.
+   address. Refused with 429 and `Retry-After`.
 2. **The form.** Size, JSON, addresses, the payer, the budget, and that an
    inline spec hashes to `jobSpecHash`. No network is needed for any of it.
 3. **The answer from memory.** The same request within 15 seconds gets the
-   same answer, also while the first one is still being worked out.
+   same answer, also while the first one is still being worked out. A request
+   that does not say which text it is about is worked out each time.
 4. **The job.** The task or listing has to exist and take an approval. Reads
-   for many jobs go out together, up to 100 in one RPC call and ten calls a
+   for many jobs go out together, up to 100 in one RPC call and four calls a
    second per instance. An instance that is asked about more than 50 different
    jobs in ten seconds compares them with one list of all open tasks (or all
    listings), which it reads every five seconds (`getProgramAccounts`). A job
    made since then gets 404 with `retryable` and is found a moment later.
 5. **The ceiling for everyone**, `RATE_LIMIT_GLOBAL` per window, only for work
-   that costs more than a read: fetching a caller's URI, writing to the
+   that costs more than a read: fetching a caller's own URI, writing to the
    registry, preparing an approval for a text the chain does not name, or an
-   approval this service pays for. There is one ceiling for each of these
-   kinds of job, so one that is used up does not hold up the others:
-   - jobs whose text the chain names (a hired task, a request posted with the
-     hash in its description, a listing). When the registry already serves the
-     text, they need none of this work and no ceiling applies to them;
-   - tasks made within the last hour that name no text;
-   - all other tasks;
+   approval this service pays for.
+
+   A job needs none of this when the chain names its text (a hired task, a
+   request posted with the hash in its description, a listing) and the text is
+   published under its own hash, at the registry or in one of the
+   `JOB_SPEC_STORES`. No ceiling applies to it then. A client that creates tasks
+   itself gets there by publishing the spec first and writing its hash into the
+   first 32 bytes of the task's `description`.
+
+   For the rest there are four ceilings, so one that is used up does not hold
+   up the others:
+   - jobs made or changed within the last hour whose text the chain names;
+   - other jobs of the last hour;
+   - older jobs;
    - approvals this service pays for (`REQUESTER_PAYS=false`).
 
    One address gets at most `RATE_LIMIT_PER_IP` places of a ceiling per window,
@@ -237,8 +244,10 @@ establishes retrievability, by the first of:
 
 1. **Already retrievable** — `GET <registry>/api/job-specs/<hash>` returns
    hash-matching content (`JOB_SPEC_REGISTRY_URL`, default the official
-   `https://marketplace.agenc.tech` registry). The agenc.ag / kit
-   `tasks create-reviewed-public` flow always publishes first, so it passes here.
+   `https://marketplace.agenc.tech` registry), or a store that keeps every text
+   under its own hash does (`JOB_SPEC_STORES`, addresses with `{hash}` in them,
+   default the store agenc.ag publishes to). The agenc.ag, AgenC wallet and kit
+   `tasks create-reviewed-public` flows always publish first, so they pass here.
 2. **Retrievable at your URI** — an https `specUri` whose bytes (or canonical
    payload) hash to `jobSpecHash`, fetched behind the SSRF guard.
 3. **Pinned by the service** — when you sent the full payload inline, the

@@ -100,7 +100,14 @@ import {
 import { base58Decode, base58Encode } from "./base58.js";
 import { fetchJobSpecBody, JobSpecCheckError } from "./ssrf-fetch.js";
 import { moderationPolicyHashBytes, moderationPolicyHashHex } from "./policy.js";
-import { MODERATION_STATUS, scanPayload, scannerHashBytes, type ModerationReason, type Verdict } from "./scan.js";
+import {
+  MODERATION_STATUS,
+  scanPayload,
+  scannerHashBytes,
+  type ModerationReason,
+  type ScanResult,
+  type Verdict,
+} from "./scan.js";
 import {
   ModerationRejectError,
   ModerationSignerUnavailableError,
@@ -109,14 +116,14 @@ import {
 import {
   DEFAULT_JOB_SPEC_REGISTRY_URL,
   ensureSpecRetrievable,
-  jobSpecRegistryObjectUrl,
-  readRegistryObject,
+  publishedAddresses,
+  readPublished,
   unwrapPayload,
   type SpecRetrievability,
 } from "./retrievability.js";
 import { budgetInstructions, measuredUnits, requesterBudget } from "./compute-budget.js";
 import { requireSigningRevision } from "./revision.js";
-import { RecentReads } from "./recent.js";
+import { RecentReads, rpcDeadline } from "./recent.js";
 
 /** Machine-readable codes of the revision 9 refusals made before signing. */
 export const REFUSAL_CODES = {
@@ -298,27 +305,31 @@ export interface ResolvedSpec {
   retrievedFromUri?: string;
 }
 
+function requireHttps(specUri: string): void {
+  if (typeof specUri !== "string" || !/^https:\/\//i.test(specUri.trim())) {
+    throw new ModerationRejectError(422, "Spec URI is not an https URL the signer can fetch.");
+  }
+}
+
 /**
  * Fetch a remote spec body, mapping errors to a typed reject: behind the SSRF
- * guard, or straight from the operator's registry when it is the registry's own
- * address (`fromRegistry`).
+ * guard, or straight from the registry or a store the operator chose when it is
+ * the address of this very hash there (`published`).
  */
 async function fetchSpecBody(
   specUri: string,
-  fromRegistry: boolean,
+  published: boolean,
 ): Promise<{ text: string; rawSha256Hex: string }> {
-  if (fromRegistry) {
+  if (published) {
     try {
-      const text = await readRegistryObject(specUri);
+      const text = await readPublished(specUri);
       return { text, rawSha256Hex: createHash("sha256").update(text, "utf8").digest("hex") };
     } catch (error) {
       const why = error instanceof Error ? error.message : "it could not be read";
       throw new ModerationRejectError(502, `Could not fetch the hosted spec: ${why}.`);
     }
   }
-  if (typeof specUri !== "string" || !/^https:\/\//i.test(specUri.trim())) {
-    throw new ModerationRejectError(422, "Spec URI is not an https URL the signer can fetch.");
-  }
+  requireHttps(specUri);
   try {
     const body = await fetchJobSpecBody(specUri.trim());
     return { text: body.text, rawSha256Hex: body.sha256 };
@@ -362,8 +373,8 @@ export async function resolveSpecAgainstHash(params: {
    * sha256(raw bytes) == target, mirroring the URI path's raw-byte acceptance.
    */
   rawText?: string | undefined;
-  /** `specUri` is the operator's registry's own address for this hash. */
-  fromRegistry?: boolean;
+  /** `specUri` is where the registry or a known store keeps this very hash. */
+  published?: boolean;
   /** What to call the mismatch in errors ("listing spec" / "task spec"). */
   what: string;
 }): Promise<ResolvedSpec> {
@@ -411,7 +422,7 @@ export async function resolveSpecAgainstHash(params: {
   if (!params.specUri) {
     throw new ModerationRejectError(400, `Provide the ${params.what} inline (spec) or by URI (specUri).`);
   }
-  const { text, rawSha256Hex } = await fetchSpecBody(params.specUri, params.fromRegistry === true);
+  const { text, rawSha256Hex } = await fetchSpecBody(params.specUri, params.published === true);
   const retrievedFromUri = params.specUri.trim();
   const document = parseSpecDocument(text);
   const payload = unwrapPayload(document);
@@ -586,7 +597,9 @@ async function recordDepositLamports(
   const [{ value: account }, rent] = await Promise.all([
     rpc.getAccountInfo(record, { commitment: "confirmed", encoding: "base64" }).send(),
     rents.get(String(recordSpace), async () =>
-      rpc.getMinimumBalanceForRentExemption(BigInt(recordSpace), { commitment: "confirmed" }).send(),
+      rpc
+        .getMinimumBalanceForRentExemption(BigInt(recordSpace), { commitment: "confirmed" })
+        .send(rpcDeadline()),
     ),
   ]);
   const full = BigInt(rent);
@@ -639,12 +652,14 @@ async function prepareRequesterPayment(params: {
   // What a payment consumes does not depend on the caller's price or cap.
   const prefix = params.computeBudget
     ? budgetInstructions(
-        await recent.units.get(`${params.record} ${payer.address}`, () => measuredUnits(recent.rpc, build)),
+        await recent.units.get(`${params.record} ${payer.address} ${deposit > 0n}`, () =>
+          measuredUnits(recent.rpc, build),
+        ),
         params.computeBudget,
       )
     : [];
   const latestBlockhash = await recent.blockhashes.get("latest", async () =>
-    (await recent.rpc.getLatestBlockhash({ commitment: "confirmed" }).send()).value,
+    (await recent.rpc.getLatestBlockhash({ commitment: "confirmed" }).send(rpcDeadline())).value,
   );
   const message = setTransactionMessageLifetimeUsingBlockhash(latestBlockhash, build(prefix));
   const partial = await partiallySignTransactionMessageWithSigners(message);
@@ -733,6 +748,8 @@ export interface AttestDeps {
   jobSpecRegistryUrl?: string;
   /** Operator registry write token; wallet upload tickets are used when null. */
   jobSpecRegistryToken?: string | null;
+  /** Stores that keep a text under its own hash, as addresses with `{hash}` (default: none). */
+  jobSpecStores?: readonly string[];
   /**
    * When true this service never pays for an approval: a request that names
    * no `payer` is refused (402). A request that names one is always answered
@@ -744,7 +761,7 @@ export interface AttestDeps {
   recent?: RecentReads;
   /**
    * Called once, before the first step of a request that costs more than a
-   * read: fetching a caller's URI, writing to the registry, preparing an
+   * read: fetching a caller's own URI, writing to the registry, preparing an
    * approval for a text the chain does not name, or paying for one. Throws
    * when this kind of work has to wait. `subject` is the task or listing.
    */
@@ -756,23 +773,29 @@ export interface AttestDeps {
  * so one that is used up never holds up another.
  *
  *  - "paid": this service's signer pays for the approval.
- *  - "named": the chain names the text. A hired task commits to its job-spec
- *    hash, a request posted by the AgenC wallet carries it in its description,
- *    and a listing carries its spec hash: each has exactly one text.
- *  - "new": a task made within the last hour that names no text.
- *  - "other": everything else.
+ *  - "named": the chain names the text, and the job was made or changed within
+ *    the last hour.
+ *  - "new": the chain does not name the text, and the job is as new.
+ *  - "other": everything older.
  */
 export type Lane = "paid" | "named" | "new" | "other";
 
-const NEW_TASK_SECONDS = 60 * 60;
+const NEW_SECONDS = 60 * 60;
 
-function taskLane(task: { description: ArrayLike<number>; createdAt: bigint }, targetHashHex: string): Lane {
-  const description = Uint8Array.from(task.description);
-  const named = [description.subarray(0, 32), description.subarray(32, 64)].some(
-    (half) => toHex(half) === targetHashHex,
-  );
-  if (named) return "named";
-  return Number(task.createdAt) > Date.now() / 1000 - NEW_TASK_SECONDS ? "new" : "other";
+/** The lane of a job the caller pays for, by when it was made or last changed (unix seconds). */
+function laneOf(named: boolean, changedAt: bigint): Lane {
+  if (Number(changedAt) <= Date.now() / 1000 - NEW_SECONDS) return "other";
+  return named ? "named" : "new";
+}
+
+/**
+ * Whether a task's own description names this text: a hired task commits to its
+ * job-spec hash in the second half, and a request posted by the AgenC wallet
+ * carries it in the first. Exactly one text can then be approved for it.
+ */
+function namesText(description: ArrayLike<number>, hashHex: string): boolean {
+  const bytes = Uint8Array.from(description);
+  return [bytes.subarray(0, 32), bytes.subarray(32, 64)].some((half) => toHex(half) === hashHex);
 }
 
 /** An account this program wrote as the kind its discriminator says. */
@@ -816,27 +839,56 @@ function admission(deps: AttestDeps, subject: string, lane: () => Lane): () => P
   return () => (asked ??= deps.admit?.(lane(), subject) ?? Promise.resolve());
 }
 
+/** A spec that hashes to its target: the inline one, or a fetched one that is scanned already. */
+export type CheckedSpec = Omit<ResolvedSpec, "payload"> &
+  ({ payload: Record<string, unknown>; scan?: undefined } | { payload: null; scan: ScanResult });
+
+/** Fetch a spec, check it and scan it. The text itself is not kept: nothing needs it again. */
+async function fetchAndScan(params: Parameters<typeof resolveSpecAgainstHash>[0]): Promise<CheckedSpec> {
+  const { payload, ...spec } = await resolveSpecAgainstHash(params);
+  return { ...spec, payload: null, scan: scanPayload(payload) };
+}
+
 /**
- * An inline spec needs no network. One behind a URI is fetched once and
- * remembered by its hash and address. The registry's copy of a text the chain
- * names is an ordinary read; any other address is costly work.
+ * An inline spec needs no network. A text the chain names is first looked for
+ * where it would be published under its own hash, whatever URI was sent: that
+ * is an ordinary read. Fetching any other URI is costly work.
  */
 async function resolveSpec(
   deps: AttestDeps,
   recent: RecentReads,
   admit: () => Promise<void>,
-  lane: Lane,
+  named: boolean,
   params: Parameters<typeof resolveSpecAgainstHash>[0],
-): Promise<ResolvedSpec> {
+): Promise<CheckedSpec> {
   if (params.spec || !params.specUri) return resolveSpecAgainstHash(params);
-  const registry = deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL;
-  const fromRegistry =
-    lane === "named" && params.specUri.trim() === jobSpecRegistryObjectUrl(registry, params.targetHashHex);
-  // Only what the address itself answers is remembered for others: neither a
-  // place that this request did not get, nor a slot that was not free for it.
-  const key = `${fromRegistry ? "registry" : "address"} ${params.targetHashHex} ${params.specUri}`;
-  if (!fromRegistry && !recent.fetched.has(key)) await admit();
-  return recent.fetched.get(key, () => resolveSpecAgainstHash({ ...params, fromRegistry }));
+  const { targetHashHex, what } = params;
+  const specUri = params.specUri.trim();
+  const addresses = publishedAddresses(
+    deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
+    deps.jobSpecStores ?? [],
+    targetHashHex,
+  );
+  if (named) {
+    const found = await recent.publishedSpecs.get(targetHashHex, async () => {
+      let failure: unknown;
+      for (const address of new Set([...addresses.filter((known) => known === specUri), ...addresses])) {
+        try {
+          return await fetchAndScan({ targetHashHex, specUri: address, published: true, what });
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      return { failure };
+    });
+    if (!("failure" in found)) return found;
+    if (addresses.includes(specUri)) throw found.failure;
+  }
+  // Only what the address answers is remembered for others, not that this
+  // request got no place in its ceiling.
+  const key = `${targetHashHex} ${specUri}`;
+  if (!recent.fetchedSpecs.has(key)) await admit();
+  return recent.fetchedSpecs.get(key, () => fetchAndScan({ targetHashHex, specUri, what }));
 }
 
 /** The hash a pre-pin request is for: the declared one, else the inline spec's own. */
@@ -894,42 +946,56 @@ export async function attestListing(
   const recent = deps.recent ?? new RecentReads(deps.rpcUrl);
   const listingAddr = address(params.listing);
 
-  const maybe = await recent.listing(listingAddr);
-  if (maybe === null) throw notListed("listing");
-  if (!maybe.exists || !isProgramAccount(maybe, getServiceListingDiscriminatorBytes())) {
-    throw new ModerationRejectError(404, "This listing does not exist on-chain.");
-  }
-  if (maybe.data.state === ListingState.Retired) {
-    throw new ModerationRejectError(
-      409,
-      "This listing is retired, so nobody can hire it and there is nothing to approve.",
-      { code: REFUSAL_CODES.listingRetired },
-    );
-  }
-  // Revision 9: a provider cannot moderate its own listing (program error
-  // 6434). Refused here, before any scan or registry work, instead of handing
-  // out a transaction the program would fail.
-  if (moderator !== null && String(maybe.data.authority) === moderator.address) {
-    throw new ModerationRejectError(
-      422,
-      "This service's signer is the provider of this listing. A provider cannot moderate its own listing, so this service will not approve it. Ask another attestor.",
-      { code: REFUSAL_CODES.moderatorIsListingProvider },
-    );
-  }
-  const onChainSpecHashHex = toHex(maybe.data.specHash as Uint8Array);
-  const specUri = params.specUri ?? (maybe.data.specUri as string);
-  // One text per listing, but any wallet may pay and any URI may be named.
-  const usual =
-    (payer === null || String(maybe.data.authority) === payer) && specUri === (maybe.data.specUri as string);
-  const lane: Lane = pays(moderator, payer) ? "paid" : usual ? "named" : "other";
-  const admit = admission(deps, params.listing, () => lane);
-  const resolved = await resolveSpec(deps, recent, admit, lane, {
-    targetHashHex: onChainSpecHashHex,
-    spec: params.spec,
-    specUri,
-    what: "listing spec",
+  const listingAndSpec = async (now: boolean) => {
+    const maybe = await recent.listing(listingAddr, now);
+    if (maybe === null) throw notListed("listing");
+    if (!maybe.exists || !isProgramAccount(maybe, getServiceListingDiscriminatorBytes())) {
+      throw new ModerationRejectError(404, "This listing does not exist on-chain.");
+    }
+    if (maybe.data.state === ListingState.Retired) {
+      throw new ModerationRejectError(
+        409,
+        "This listing is retired, so nobody can hire it and there is nothing to approve.",
+        { code: REFUSAL_CODES.listingRetired },
+      );
+    }
+    // Revision 9: a provider cannot moderate its own listing (program error
+    // 6434). Refused here, before any scan or registry work, instead of handing
+    // out a transaction the program would fail.
+    if (moderator !== null && String(maybe.data.authority) === moderator.address) {
+      throw new ModerationRejectError(
+        422,
+        "This service's signer is the provider of this listing. A provider cannot moderate its own listing, so this service will not approve it. Ask another attestor.",
+        { code: REFUSAL_CODES.moderatorIsListingProvider },
+      );
+    }
+    const onChainSpecHashHex = toHex(maybe.data.specHash as Uint8Array);
+    const specUri = params.specUri ?? (maybe.data.specUri as string);
+    // A listing names its text. Any wallet may pay for the approval though, and
+    // any address may be sent with it.
+    const named = String(maybe.data.authority) === payer && specUri === (maybe.data.specUri as string);
+    const lane = pays(moderator, payer) ? "paid" : laneOf(named, maybe.data.updatedAt);
+    const admit = admission(deps, params.listing, () => lane);
+    const resolved = await resolveSpec(deps, recent, admit, named, {
+      targetHashHex: onChainSpecHashHex,
+      spec: params.spec,
+      specUri,
+      what: "listing spec",
+    });
+    return { maybe, named, admit, resolved };
+  };
+
+  // What was read a moment ago is good enough to check a text against. A text
+  // that does not fit may belong to newer words, and a request without one asks
+  // about the words of now: then the listing is read again.
+  const remembered = params.spec !== undefined && recent.listings.has(listingAddr);
+  const { maybe, named, admit, resolved } = await listingAndSpec(!params.spec).catch((error: unknown) => {
+    if (remembered && error instanceof ModerationRejectError && error.httpStatus === 422) {
+      return listingAndSpec(true);
+    }
+    throw error;
   });
-  const scan = scanPayload(resolved.payload);
+  const scan = resolved.scan ?? scanPayload(resolved.payload);
 
   const policyHash = moderationPolicyHashHex();
   if (scan.verdict !== "clean" || moderator === null) {
@@ -946,7 +1012,7 @@ export async function attestListing(
   }
 
   const mode = await signingMode(recent, moderator);
-  if (lane !== "named") await admit();
+  if (!named) await admit();
 
   // Every attestation implies retrievable content — fail-closed before signing
   // (after signer-mode and revision checks, so a misconfigured deployment
@@ -954,13 +1020,14 @@ export async function attestListing(
   const retrievability = await ensureSpecRetrievable({
     registryUrl: deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     registryToken: deps.jobSpecRegistryToken ?? null,
+    stores: deps.jobSpecStores ?? [],
     targetHashHex: resolved.specHashHex,
     payload: resolved.payload,
     candidateUris: [params.specUri, maybe.data.specUri as string],
     resolvedFromUri: resolved.retrievedFromUri,
     moderator,
     what: "listing spec",
-  }, { registry: recent.registry, beforeWork: admit });
+  }, { published: recent.published, elsewhere: recent.elsewhere, beforeWork: admit });
 
   const ttl = expiresAt(deps.attestationTtlSeconds);
   const instruction = (await facade.recordListingModeration({
@@ -1068,17 +1135,19 @@ export async function attestTask(
   let taskAccount: Awaited<ReturnType<RecentReads["task"]>> = null;
 
   // PRE-PIN (a hash, a spec or a URI was sent): the target hash comes from the
-  // caller. An inline spec has to hash to it before anything is read.
+  // caller. Before anything is read, an inline spec has to hash to it, and
+  // without one there has to be an https URI.
   const target = params.jobSpecHash || params.spec || params.specUri ? await prePinTarget(params) : null;
-  let resolved: ResolvedSpec | null =
-    target !== null && params.spec
-      ? await resolveSpecAgainstHash({
-          targetHashHex: target,
-          spec: params.spec,
-          rawText: params.rawText,
-          what: "task spec",
-        })
-      : null;
+  let resolved: CheckedSpec | null = null;
+  if (target !== null && !params.spec && params.specUri) requireHttps(params.specUri);
+  else if (target !== null) {
+    resolved = await resolveSpecAgainstHash({
+      targetHashHex: target,
+      spec: params.spec,
+      rawText: params.rawText,
+      what: "task spec",
+    });
+  }
 
   // Verdict-only mode records nothing, so the on-chain existence check adds
   // no protection — skip the read for self-contained (pre-pin) requests.
@@ -1124,8 +1193,11 @@ export async function attestTask(
     }
   }
 
-  let lane: Lane = pays(moderator, payer) ? "paid" : "other";
-  const admit = admission(deps, params.task, () => lane);
+  const paid = pays(moderator, payer);
+  let named = false;
+  const admit = admission(deps, params.task, () =>
+    paid ? "paid" : taskAccount?.exists ? laneOf(named, taskAccount.data.createdAt) : "other",
+  );
   if (target !== null) {
     // A revision-5 listing hire commits its task-specific job-spec hash before
     // funds move. Do not spend registry bandwidth or record an unusable
@@ -1166,10 +1238,8 @@ export async function attestTask(
         }
       }
     }
-    if (taskAccount?.exists && !pays(moderator, payer)) {
-      lane = taskLane(taskAccount.data, target);
-    }
-    resolved ??= await resolveSpec(deps, recent, admit, lane, {
+    named = taskAccount?.exists === true && namesText(taskAccount.data.description, target);
+    resolved ??= await resolveSpec(deps, recent, admit, named, {
       targetHashHex: target,
       specUri: params.specUri,
       what: "task spec",
@@ -1184,15 +1254,15 @@ export async function attestTask(
       );
     }
     // The pinned spec: the chain names both the text and where it is.
-    if (lane !== "paid") lane = "named";
-    resolved = await resolveSpec(deps, recent, admit, lane, {
+    named = true;
+    resolved = await resolveSpec(deps, recent, admit, named, {
       targetHashHex: toHex(jobSpec.data.jobSpecHash as Uint8Array),
       specUri: jobSpec.data.jobSpecUri as string,
       what: "task spec",
     });
   }
 
-  const scan = scanPayload(resolved.payload);
+  const scan = resolved.scan ?? scanPayload(resolved.payload);
   const policyHash = moderationPolicyHashHex();
   if (scan.verdict !== "clean" || moderator === null) {
     // Held verdict, or verdict-only mode (no signer configured — disclosed at /v1/info).
@@ -1208,7 +1278,7 @@ export async function attestTask(
   }
 
   const mode = await signingMode(recent, moderator);
-  if (lane !== "named") await admit();
+  if (paid || !named) await admit();
 
   // Every attestation implies retrievable content — fail-closed before
   // signing. A CLEAN record for a spec nobody can fetch produces a task
@@ -1218,13 +1288,14 @@ export async function attestTask(
   const retrievability = await ensureSpecRetrievable({
     registryUrl: deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     registryToken: deps.jobSpecRegistryToken ?? null,
+    stores: deps.jobSpecStores ?? [],
     targetHashHex: resolved.specHashHex,
     payload: resolved.payload,
     candidateUris: [params.specUri],
     resolvedFromUri: resolved.retrievedFromUri,
     moderator,
     what: "task spec",
-  }, { registry: recent.registry, beforeWork: admit });
+  }, { published: recent.published, elsewhere: recent.elsewhere, beforeWork: admit });
 
   const ttl = expiresAt(deps.attestationTtlSeconds);
   // Revision 9: the record's rent payer. With a `payer` (checked above to be

@@ -18,7 +18,8 @@ import {
   type fetchMaybeHireRecord,
 } from "@tetsuo-ai/marketplace-sdk";
 import { base58Encode } from "./base58.js";
-import type { ResolvedSpec } from "./signer.js";
+import type { PublishedCopy } from "./retrievability.js";
+import type { CheckedSpec } from "./signer.js";
 
 type Rpc = ReturnType<typeof createSolanaRpc>;
 type Maybe<Fetch extends (...args: never[]) => unknown> = Awaited<ReturnType<Fetch>>;
@@ -28,7 +29,7 @@ const MINUTE = 60 * SECOND;
 
 /** Values by key, each kept for a while, at most `max` of them (the oldest goes first). */
 export class Recent<T> {
-  readonly #entries = new Map<string, { until: number; value: Promise<T> }>();
+  readonly #entries = new Map<string, { since: number; until: number; value: Promise<T> }>();
 
   constructor(
     private readonly max: number,
@@ -39,16 +40,27 @@ export class Recent<T> {
     private readonly attemptMs = 15 * SECOND,
   ) {}
 
+  #known(key: string): Promise<T> | undefined {
+    const entry = this.#entries.get(key);
+    const now = Date.now();
+    // Nothing is older than the clock says: one that was set back keeps nothing alive.
+    return entry && entry.since <= now && now < entry.until ? entry.value : undefined;
+  }
+
   has(key: string): boolean {
-    return (this.#entries.get(key)?.until ?? 0) > Date.now();
+    return this.#known(key) !== undefined;
   }
 
   /** The value kept under `key`, else what `load` brings. */
   get(key: string, load: () => Promise<T>): Promise<T> {
-    const known = this.#entries.get(key);
-    if (known && known.until > Date.now()) return known.value;
+    return this.#known(key) ?? this.renew(key, load);
+  }
+
+  /** What `load` brings now, for everyone who asks from here on. */
+  renew(key: string, load: () => Promise<T>): Promise<T> {
     // Until it has settled, everyone who asks gets this attempt.
-    const entry = { until: Date.now() + this.attemptMs, value: load() };
+    const now = Date.now();
+    const entry = { since: now, until: now + this.attemptMs, value: load() };
     this.#entries.delete(key);
     this.#entries.set(key, entry);
     if (this.#entries.size > this.max) this.#entries.delete(this.#entries.keys().next().value!);
@@ -64,34 +76,43 @@ export class Recent<T> {
   }
 }
 
+/** No RPC call is waited for longer: many requests may be waiting for the same one. */
+export const rpcDeadline = () => ({ abortSignal: AbortSignal.timeout(5 * SECOND) });
+
 /** The most accounts one `getMultipleAccounts` call may name. */
 const GROUP_MAX = 100;
-const CALL_EVERY_MS = 100;
-const CALLS_IN_RESERVE = 20;
+const CALL_EVERY_MS = 250;
+const CALLS_IN_RESERVE = 60;
 const WAITING_MAX = 2_000;
-const READ_TIMEOUT_MS = 10_000;
-const READ_CONFIG = { commitment: "confirmed", encoding: "base64" } as const;
+/** Every account this service reads is smaller than this. Of a larger one nobody needs the rest. */
+const READ_CONFIG = {
+  commitment: "confirmed",
+  encoding: "base64",
+  dataSlice: { offset: 0, length: 2_048 },
+} as const;
 
 /**
  * The same RPC client, but single account reads leave in groups. A quiet
  * instance reads at once. A busy one has used up its reserve of calls and gets
- * a new one every 100 ms, and everything asked for until then leaves together,
- * up to 100 accounts in one call. So however many tasks an instance is asked
- * about, it settles at ten of these calls a second.
+ * a new one every 250 ms, and everything asked for until then leaves together,
+ * up to 100 accounts in one call. An account that is already waiting is not
+ * asked for twice. So however many tasks an instance is asked about, it settles
+ * at four of these calls a second.
  */
 export function groupAccountReads(rpc: Rpc): Rpc {
   interface Read {
     account: Address;
+    answer: Promise<unknown>;
     resolve: (answer: unknown) => void;
     reject: (error: unknown) => void;
   }
-  const waiting: Read[] = [];
+  const waiting = new Map<Address, Read>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let calls = CALLS_IN_RESERVE;
   let countedAt = Date.now();
 
   async function readGroup(group: Read[]): Promise<void> {
-    const options = { abortSignal: AbortSignal.timeout(READ_TIMEOUT_MS) };
+    const options = rpcDeadline();
     try {
       if (group.length === 1) {
         group[0]!.resolve(await rpc.getAccountInfo(group[0]!.account, READ_CONFIG).send(options));
@@ -110,8 +131,10 @@ export function groupAccountReads(rpc: Rpc): Rpc {
   function send(): void {
     timer = null;
     calls -= 1;
-    void readGroup(waiting.splice(0, GROUP_MAX));
-    if (waiting.length > 0) schedule();
+    const group = [...waiting.values()].slice(0, GROUP_MAX);
+    for (const { account } of group) waiting.delete(account);
+    void readGroup(group);
+    if (waiting.size > 0) schedule();
   }
 
   function schedule(): void {
@@ -124,15 +147,18 @@ export function groupAccountReads(rpc: Rpc): Rpc {
   }
 
   const getAccountInfo = (account: Address) => ({
-    send: () =>
-      new Promise((resolve, reject) => {
-        if (waiting.length >= WAITING_MAX) {
-          reject(new Error("Too many account reads are waiting. Retry shortly."));
-          return;
-        }
-        waiting.push({ account, resolve, reject });
-        schedule();
-      }),
+    send: async () => {
+      const already = waiting.get(account);
+      if (already) return already.answer;
+      if (waiting.size >= WAITING_MAX) {
+        throw new Error("Too many account reads are waiting. Retry shortly.");
+      }
+      const read = { account } as Read;
+      read.answer = new Promise((resolve, reject) => Object.assign(read, { resolve, reject }));
+      waiting.set(account, read);
+      schedule();
+      return read.answer;
+    },
   });
   return new Proxy(rpc, {
     get: (target, name) =>
@@ -164,9 +190,11 @@ export class RecentReads {
     return this.tasks.get(at, () => fetchMaybeTask(this.rpc, at));
   }
 
-  async listing(at: Address): Promise<Maybe<typeof fetchMaybeServiceListing> | null> {
+  /** A provider can change a listing's words at any time: `now` asks the chain again. */
+  async listing(at: Address, now: boolean): Promise<Maybe<typeof fetchMaybeServiceListing> | null> {
     if (!this.listings.has(at) && (await this.#isUnlisted("listing", at))) return null;
-    return this.listings.get(at, () => fetchMaybeServiceListing(this.rpc, at));
+    const read = () => fetchMaybeServiceListing(this.rpc, at);
+    return now ? this.listings.renew(at, read) : this.listings.get(at, read);
   }
 
   /**
@@ -202,7 +230,7 @@ export class RecentReads {
           },
         })),
       })
-      .send({ abortSignal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+      .send(rpcDeadline());
     // A marketplace without a single job is more likely a node that does not know them.
     if (accounts.length === 0) throw new Error("The RPC node listed no accounts.");
     return new Set(accounts.map(({ pubkey }) => pubkey));
@@ -223,16 +251,22 @@ export class RecentReads {
   readonly hires = new Recent<Maybe<typeof fetchMaybeHireRecord>>(10_000, 10 * SECOND);
   /** How the signer is authorized, read together with the program's revision stamp. */
   readonly signing = new Recent<{ moderationAttestor: Address | null }>(4, 10 * SECOND, 2 * SECOND);
-  /** Hash-checked specs fetched from a URI. Few, because one may be 256 KiB of text. */
-  readonly fetched = new Recent<ResolvedSpec>(30, 10 * MINUTE, 5 * SECOND);
+  /** Specs that were fetched, checked and scanned: under their own hash, and by hash and URI elsewhere. */
+  readonly publishedSpecs = new Recent<CheckedSpec | { failure: unknown }>(10_000, (found) =>
+    "failure" in found ? 2 * SECOND : 10 * MINUTE,
+  );
+  readonly fetchedSpecs = new Recent<CheckedSpec>(10_000, 10 * MINUTE);
   /**
-   * Whether the registry serves a spec, by its hash: null when it does (what is
-   * stored under a hash cannot change), else why not, which is asked again soon.
+   * Where a spec is published under its own hash. What is stored there cannot
+   * change; a spec that was not found is looked for again soon.
    */
-  readonly registry = new Recent<string | null>(10_000, (failure) => (failure === null ? 10 * MINUTE : 2 * SECOND));
+  readonly published = new Recent<PublishedCopy>(10_000, (copy) => ("address" in copy ? 10 * MINUTE : 2 * SECOND));
+  /** Specs that some other address served, by hash and address. */
+  readonly elsewhere = new Recent<true>(10_000, 10 * MINUTE);
   readonly deposits = new Recent<bigint>(10_000, 5 * SECOND);
   readonly rents = new Recent<bigint>(8, MINUTE);
-  readonly units = new Recent<bigint>(10_000, 10 * SECOND, 3 * SECOND);
+  /** What a payment consumes: the same for the same record, payer and kind of deposit. */
+  readonly units = new Recent<bigint>(10_000, 5 * MINUTE, 10 * SECOND);
   readonly blockhashes = new Recent<Awaited<ReturnType<ReturnType<Rpc["getLatestBlockhash"]>["send"]>>["value"]>(
     1,
     5 * SECOND,

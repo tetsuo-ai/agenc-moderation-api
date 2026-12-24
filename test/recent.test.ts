@@ -87,17 +87,17 @@ describe("groupAccountReads", () => {
     expect((rpc as unknown as { getSlot: () => string }).getSlot()).toBe("passed on");
   });
 
-  it("makes ten calls a second when it is asked without a pause", async () => {
+  it("makes four calls a second when it is asked without a pause", async () => {
     const { calls, rpc } = node();
     const reads: Promise<unknown>[] = [];
-    for (let ms = 0; ms < 10_000; ms += 1) {
-      reads.push(read(rpc, someAddress(ms)));
-      await vi.advanceTimersByTimeAsync(1);
+    for (let n = 0; n < 10_000; n += 1) {
+      reads.push(read(rpc, someAddress(n)));
+      await vi.advanceTimersByTimeAsync(5);
     }
     await vi.runAllTimersAsync();
     await Promise.all(reads);
-    // Twenty in reserve, then one every 100 ms.
-    expect(calls.length).toBeLessThanOrEqual(122);
+    // Sixty in reserve, then one every 250 ms for fifty seconds.
+    expect(calls.length).toBeLessThanOrEqual(262);
     expect(calls.reduce((sum, count) => sum + count, 0)).toBe(10_000);
   });
 

@@ -1,7 +1,7 @@
 /**
- * The three services this one talks to, answered from memory: a Solana RPC
- * node with real account bytes, the job-spec registry and the shared counter
- * store. Everything goes through the global `fetch`, so the RPC client, the
+ * The services this one talks to, answered from memory: a Solana RPC node with
+ * real account bytes, the job-spec registry, the store where the AgenC wallet
+ * publishes, and the shared counters. Everything goes through the global `fetch`, so the RPC client, the
  * SDK's decoders and the limits run as they do in a deployment, and every call
  * is counted.
  */
@@ -29,6 +29,8 @@ import { base58Decode, base58Encode } from "../src/base58.js";
 export const RPC = "https://rpc.test";
 export const REGISTRY = "https://registry.test";
 export const STORE = "https://store.test";
+/** Where the wallet's texts lie, each under its own hash. */
+export const TEXTS = "https://texts.test/job-specs/{hash}.json";
 
 const blank = new Uint8Array(4_096);
 
@@ -43,11 +45,19 @@ export class FakeNetwork {
   /** Calls by what they were: an RPC method, "registry GET", "store". */
   calls: Record<string, number> = {};
   accounts = new Map<string, { owner: string; data: Uint8Array }>();
+  /** The registry's texts, and those in the store where the wallet publishes. */
   specs = new Map<string, unknown>();
+  texts = new Map<string, unknown>();
+  /** RPC calls that would be waited for without an end. */
+  unbounded = 0;
+  /** RPC methods that do not answer until the caller gives up. */
+  silent = new Set<string>();
   counters = new Map<string, number>();
   storeUp = true;
   /** Not every RPC node lists a program's accounts. */
   listsAccounts = true;
+  /** The most bytes of one account the node had to send. */
+  largest = 0;
   /** How long the RPC node takes to answer. */
   rpcDelayMs = 0;
   moderator = "" as Address;
@@ -95,11 +105,15 @@ export class FakeNetwork {
     return at;
   }
 
-  /** Publish a spec at the registry; returns its hash. */
-  async publish(payload: Record<string, unknown>): Promise<{ hex: string; bytes: Uint8Array }> {
+  /** Publish a spec at the registry, or in the wallet's store; returns its hash and address. */
+  async publish(
+    payload: Record<string, unknown>,
+    where = this.specs,
+  ): Promise<{ hex: string; bytes: Uint8Array; uri: string }> {
     const { hex, bytes } = await values.canonicalJobSpecHash(payload);
-    this.specs.set(hex.toLowerCase(), payload);
-    return { hex: hex.toLowerCase(), bytes };
+    where.set(hex.toLowerCase(), payload);
+    const address = where === this.texts ? TEXTS : `${REGISTRY}/api/job-specs/{hash}`;
+    return { hex: hex.toLowerCase(), bytes, uri: address.replace("{hash}", hex.toLowerCase()) };
   }
 
   private count(what: string): void {
@@ -131,9 +145,21 @@ export class FakeNetwork {
         ? Response.json({ payload: this.specs.get(hash) })
         : Response.json({ ok: false }, { status: 404 });
     }
+    const text = /^https:\/\/texts\.test\/job-specs\/([0-9a-f]{64})\.json$/.exec(url);
+    if (text) {
+      this.count(`texts ${method}`);
+      return this.texts.has(text[1]!)
+        ? Response.json({ payload: this.texts.get(text[1]!) })
+        : Response.json({ ok: false }, { status: 404 });
+    }
     if (url !== RPC) throw new Error(`unexpected fetch: ${method} ${url}`);
     const call = JSON.parse(String(init!.body)) as { id: string; method: string; params: unknown[] };
     this.count(call.method);
+    if (!init!.signal) this.unbounded += 1;
+    if (this.silent.has(call.method)) {
+      await new Promise((_resolve, reject) =>
+        init!.signal?.addEventListener("abort", () => reject(init!.signal!.reason)));
+    }
     if (this.rpcDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.rpcDelayMs));
     if (call.method === "getProgramAccounts" && !this.listsAccounts) {
       return Response.json({ jsonrpc: "2.0", id: call.id, error: { code: -32_601, message: "Method not found" } });
@@ -143,11 +169,14 @@ export class FakeNetwork {
 
   private rpc(method: string, params: unknown[]): unknown {
     const context = { slot: 1 };
+    const { dataSlice } = (params[1] ?? {}) as { dataSlice?: { offset: number; length: number } };
     const account = (at: string) => {
       const known = this.accounts.get(at);
       if (!known) return null;
+      const data = dataSlice ? known.data.slice(dataSlice.offset, dataSlice.offset + dataSlice.length) : known.data;
+      this.largest = Math.max(this.largest, data.length);
       return {
-        data: [Buffer.from(known.data).toString("base64"), "base64"],
+        data: [Buffer.from(data).toString("base64"), "base64"],
         executable: false, lamports: 1_000_000, owner: known.owner, rentEpoch: 0, space: known.data.length,
       };
     };

@@ -4,17 +4,15 @@
  * PER ADDRESS, for every POST, before its body is read. Counted in this
  * instance's memory, so refusing costs no call to anything. With several
  * instances an address gets at most its limit from each. One IPv6 customer
- * holds a whole /64, so a /64 counts as one address. Asking about jobs that do
- * not exist costs a chain read each, so {@link MISSES_PER_ADDRESS} of them in
- * a window use up the address's limit as well.
+ * holds a whole /64, so a /64 counts as one address.
  *
  * FOR EVERYONE TOGETHER, only before work that costs more than a read (see
  * `Lane` in signer.ts). Each lane has a ceiling of its own. One address gets at
  * most its own limit of places in it, and one task or listing at most
- * {@link PER_SUBJECT}. When the
- * Upstash REST env vars are set these counters live in shared storage and hold
- * across serverless instances; a ceiling that is reached is remembered until
- * the window ends, so the store is not asked again.
+ * {@link PER_SUBJECT}. When the Upstash REST env vars are set these counters
+ * live in shared storage and hold across serverless instances; a ceiling that
+ * is reached is remembered until the window ends, so the store is not asked
+ * again. A store that did not answer is left alone for five seconds.
  *
  * When the shared store does not answer, work this service pays for waits (the
  * signer's money needs the exact count), and all other work goes on under this
@@ -33,9 +31,6 @@ export interface RateDecision {
 }
 
 const ALLOWED: RateDecision = { allowed: true, retryAfterSeconds: 0, deniedBy: null };
-
-/** How many tasks or listings that do not exist one address can ask about in a window. */
-export const MISSES_PER_ADDRESS = 5;
 
 /** How much costly work one task or listing can ask for in a window. */
 export const PER_SUBJECT = 10;
@@ -59,21 +54,25 @@ interface WindowEntry {
   resetAt: number;
 }
 
-const MAX_WINDOWS = 100_000;
-const localWindows = new Map<string, WindowEntry>();
+type Windows = Map<string, WindowEntry>;
 
-function localIncr(key: string, windowMs: number): WindowEntry {
+const MAX_WINDOWS = 100_000;
+const addressWindows: Windows = new Map();
+/** Apart from the addresses, so that very many of those push no ceiling out. */
+const laneWindows: Windows = new Map();
+
+function localIncr(windows: Windows, key: string, windowMs: number): WindowEntry {
   const now = Date.now();
-  const existing = localWindows.get(key);
+  const existing = windows.get(key);
   if (existing && existing.resetAt > now) {
     existing.count += 1;
     return existing;
   }
   const entry = { count: 1, resetAt: now + windowMs };
-  localWindows.delete(key);
-  localWindows.set(key, entry);
+  windows.delete(key);
+  windows.set(key, entry);
   // Bounded memory: the window that was opened first goes first.
-  if (localWindows.size > MAX_WINDOWS) localWindows.delete(localWindows.keys().next().value!);
+  if (windows.size > MAX_WINDOWS) windows.delete(windows.keys().next().value!);
   return entry;
 }
 
@@ -119,21 +118,10 @@ async function upstashIncr(
 
 /** One POST from this address. Nothing but this instance's memory is asked. */
 export function addressLimit(config: ServiceConfig, ip: string): RateDecision {
-  const address = addressKey(ip);
-  const posts = localIncr(`ip:${address}`, config.rateLimitWindowMs);
-  const misses = localWindows.get(`miss:${address}`);
-  const full =
-    posts.count > config.rateLimitPerIp
-      ? posts
-      : misses && misses.count >= MISSES_PER_ADDRESS && misses.resetAt > Date.now()
-        ? misses
-        : null;
-  return full ? { allowed: false, retryAfterSeconds: secondsUntil(full.resetAt), deniedBy: "ip" } : ALLOWED;
-}
-
-/** This address asked about a task or listing that does not exist. */
-export function countMiss(config: ServiceConfig, ip: string): void {
-  localIncr(`miss:${addressKey(ip)}`, config.rateLimitWindowMs);
+  const posts = localIncr(addressWindows, addressKey(ip), config.rateLimitWindowMs);
+  return posts.count > config.rateLimitPerIp
+    ? { allowed: false, retryAfterSeconds: secondsUntil(posts.resetAt), deniedBy: "ip" }
+    : ALLOWED;
 }
 
 /** Ceilings known to be reached, by key, until their window ends. */
@@ -142,6 +130,12 @@ const reached = new Map<string, number>();
 /** After a store that did not answer, nobody waits for it again until then. */
 const STORE_PAUSE_MS = 5_000;
 let storePausedUntil = 0;
+
+function reach(key: string, until: number): { retryAfterSeconds: number } {
+  reached.set(key, until);
+  if (reached.size > MAX_WINDOWS) reached.delete(reached.keys().next().value!);
+  return { retryAfterSeconds: secondsUntil(until) };
+}
 
 /** When a ceiling that is known to be reached opens again, or null. */
 function closedUntil(key: string): number | null {
@@ -171,18 +165,12 @@ async function count(
             `agenc-moderation:${key}:${bucket}`,
             windowMs,
           );
-    if (shared !== null) {
-      if (shared <= limit) return null;
-      const endsAt = (bucket + 1) * windowMs;
-      reached.set(key, endsAt);
-      if (reached.size > MAX_WINDOWS) reached.delete(reached.keys().next().value!);
-      return { retryAfterSeconds: secondsUntil(endsAt) };
-    }
+    if (shared !== null) return shared <= limit ? null : reach(key, (bucket + 1) * windowMs);
     if (Date.now() >= storePausedUntil) storePausedUntil = Date.now() + STORE_PAUSE_MS;
     if (exact) return { retryAfterSeconds: STORE_PAUSE_MS / 1_000, storeError: true };
   }
-  const local = localIncr(key, windowMs);
-  return local.count > limit ? { retryAfterSeconds: secondsUntil(local.resetAt) } : null;
+  const local = localIncr(laneWindows, key, windowMs);
+  return local.count > limit ? reach(key, local.resetAt) : null;
 }
 
 /** A place for one piece of costly work on `subject` (a task or listing) in its lane, asked for from `ip`. */
@@ -253,7 +241,8 @@ export function addressKey(ip: string): string {
 
 /** Test hook. */
 export function __resetRateLimiterForTests(): void {
-  localWindows.clear();
+  addressWindows.clear();
+  laneWindows.clear();
   reached.clear();
   storePausedUntil = 0;
 }
