@@ -164,7 +164,8 @@ before it.
    - all other tasks;
    - approvals this service pays for (`REQUESTER_PAYS=false`).
 
-   One task or listing gets at most 10 places of a ceiling per window.
+   One address gets at most `RATE_LIMIT_PER_IP` places of a ceiling per window,
+   counted across instances, and one task or listing at most 10.
 
 ### Attest a task job spec (pre-pin — the external-marketplace flow)
 

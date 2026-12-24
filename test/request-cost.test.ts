@@ -3,8 +3,9 @@
  * bounded on its own, a ceiling for everyone only around work the chain does
  * not name, and one round of reads for requests that need the same facts.
  */
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ListingState, TaskStatus } from "@tetsuo-ai/marketplace-sdk";
+import { ListingState, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
 import { __resetRateLimiterForTests, MISSES_PER_ADDRESS, PER_SUBJECT } from "../src/rate-limit.js";
 import { createModerationApi } from "../src/router.js";
 import type { ServiceConfig } from "../src/config.js";
@@ -12,6 +13,15 @@ import { FakeNetwork, REGISTRY, RPC, someAddress, STORE } from "./fake-network.j
 
 const CREATOR = someAddress(900_001);
 const SPEC = { kind: "agenc.marketplace.jobSpec", title: "Summarize three research papers" };
+
+// The guard for strangers' addresses refuses to connect to this computer, so what it brings is given here.
+vi.mock("../src/ssrf-fetch.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/ssrf-fetch.js")>()),
+  fetchJobSpecBody: async () => {
+    const text = JSON.stringify(SPEC);
+    return { text, sha256: createHash("sha256").update(text).digest("hex") };
+  },
+}));
 
 let net: FakeNetwork;
 let clients = 0;
@@ -55,6 +65,8 @@ const budget = (price: number) => ({
 });
 
 beforeEach(async () => {
+  // The clock runs, but every test begins with a new minute: the shared counts go by the minute.
+  vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true, now: Math.ceil(Date.now() / 60_000) * 60_000 });
   __resetRateLimiterForTests();
   net = new FakeNetwork();
   await net.start();
@@ -153,6 +165,7 @@ describe("a job has to exist and wait for a check", () => {
   it("lists only open tasks without a worker, and all listings", async () => {
     const handler = api();
     const { hex, bytes } = await net.publish(SPEC);
+    await postedJob(3);
     const taken = net.task(someAddress(1), { creator: CREATOR, status: TaskStatus.InProgress, currentWorkers: 1 });
     const listing = net.listing(someAddress(2), { specHash: bytes, authority: CREATOR, state: ListingState.Paused });
     await askAbout(handler, 100);
@@ -162,6 +175,16 @@ describe("a job has to exist and wait for a check", () => {
     expect((await handler(post({ listing, spec: SPEC, payer: CREATOR }, { path }))).status).toBe(200);
     expect((await handler(post({ listing: taken, spec: SPEC, payer: CREATOR }, { path }))).status).toBe(404);
     expect(net.calls.getProgramAccounts).toBe(2);
+  });
+
+  it("does not believe a list without a single job", async () => {
+    const handler = api();
+    const accounts = net.accounts;
+    const job = await postedJob(1);
+    net.accounts = new Map();
+    await askAbout(handler, 100);
+    net.accounts = accounts;
+    expect((await handler(post(job))).status).toBe(200);
   });
 
   it("looks them up in groups when the RPC node gives no list", async () => {
@@ -351,6 +374,35 @@ describe("a ceiling for everyone only around work the chain does not name", () =
     expect((await handler(post(plainJob(200)))).status).toBe(200);
   });
 
+  it("gives one address its own share of a ceiling, across instances", async () => {
+    // Instances share nothing but the store; in this process the counts in memory are cleared instead.
+    const statuses: number[] = [];
+    for (let n = 0; n < 10; n += 1) {
+      __resetRateLimiterForTests();
+      const handler = api({ rateLimitGlobal: 100 });
+      statuses.push((await handler(post(plainJob(100 + n), { ip: "203.0.113.7" }))).status);
+    }
+    expect(statuses).toEqual([...Array(6).fill(200), ...Array(4).fill(429)]);
+    expect((await api({ rateLimitGlobal: 100 })(post(plainJob(200)))).status).toBe(200);
+  });
+
+  it("does not answer one caller with the place another one did not get", async () => {
+    const handler = api({ rateLimitGlobal: 1 });
+    const { bytes } = await values.canonicalJobSpecHash(SPEC);
+    const specUri = "https://store.test/spec.json";
+    const path = "/v1/moderation/listings";
+    const others = [1, 2].map((n) => net.listing(someAddress(n), { specHash: bytes, specUri, authority: CREATOR }));
+    const stranger = someAddress(900_002);
+    net.calls = {};
+    expect((await handler(post({ listing: others[0], payer: stranger }, { path }))).status).toBe(200);
+    // The same text at the same address, on another listing: the ceiling for strangers is reached ...
+    __resetRateLimiterForTests();
+    const later = api({ rateLimitGlobal: 1 });
+    expect((await later(post({ listing: others[1], payer: stranger }, { path }))).status).toBe(429);
+    // ... and the provider, who asks a moment later, is counted on its own.
+    expect((await later(post({ listing: others[1], payer: CREATOR }, { path }))).status).toBe(200);
+  });
+
   it("gives one task a bounded number of different texts", async () => {
     const handler = api({ rateLimitGlobal: 100 });
     for (let text = 0; text < PER_SUBJECT; text += 1) {
@@ -367,12 +419,12 @@ describe("a ceiling for everyone only around work the chain does not name", () =
     for (let n = 0; n < 5; n += 1) await handler(post(await postedJob(n)));
     expect(net.calls.store).toBeUndefined();
     for (let n = 0; n < 5; n += 1) await handler(post(plainJob(100 + n)));
-    expect(net.calls.store).toBe(10);
+    expect(net.calls.store).toBe(15);
     await handler(post(plainJob(105)));
     const asked = net.calls.store!;
-    // Known to be reached: only each new task's own count is still asked.
+    // Known to be reached: also a new address with a new task is refused without a question.
     for (let n = 0; n < 5; n += 1) expect((await handler(post(plainJob(106 + n)))).status).toBe(429);
-    expect(net.calls.store! - asked).toBeLessThanOrEqual(5);
+    expect(net.calls.store).toBe(asked);
   });
 
   it("goes on without the store when the caller pays, and waits for it when this service pays", async () => {

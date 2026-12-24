@@ -203,6 +203,8 @@ export class RecentReads {
         })),
       })
       .send({ abortSignal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    // A marketplace without a single job is more likely a node that does not know them.
+    if (accounts.length === 0) throw new Error("The RPC node listed no accounts.");
     return new Set(accounts.map(({ pubkey }) => pubkey));
   }
 

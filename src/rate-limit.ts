@@ -9,8 +9,9 @@
  * a window use up the address's limit as well.
  *
  * FOR EVERYONE TOGETHER, only before work that costs more than a read (see
- * `Lane` in signer.ts). Each lane has a ceiling of its own, and one task or
- * listing gets at most {@link PER_SUBJECT} places of it in a window. When the
+ * `Lane` in signer.ts). Each lane has a ceiling of its own. One address gets at
+ * most its own limit of places in it, and one task or listing at most
+ * {@link PER_SUBJECT}. When the
  * Upstash REST env vars are set these counters live in shared storage and hold
  * across serverless instances; a ceiling that is reached is remembered until
  * the window ends, so the store is not asked again.
@@ -138,6 +139,19 @@ export function countMiss(config: ServiceConfig, ip: string): void {
 /** Ceilings known to be reached, by key, until their window ends. */
 const reached = new Map<string, number>();
 
+/** After a store that did not answer, nobody waits for it again until then. */
+const STORE_PAUSE_MS = 5_000;
+let storePausedUntil = 0;
+
+/** When a ceiling that is known to be reached opens again, or null. */
+function closedUntil(key: string): number | null {
+  const until = reached.get(key);
+  if (until === undefined) return null;
+  if (until > Date.now()) return until;
+  reached.delete(key);
+  return null;
+}
+
 /** Count one on `key`: null when it is still within `limit`, else when to come back. */
 async function count(
   config: ServiceConfig,
@@ -145,20 +159,18 @@ async function count(
   limit: number,
   exact: boolean,
 ): Promise<{ retryAfterSeconds: number; storeError?: true } | null> {
-  const until = reached.get(key);
-  if (until !== undefined) {
-    if (until > Date.now()) return { retryAfterSeconds: secondsUntil(until) };
-    reached.delete(key);
-  }
   const windowMs = config.rateLimitWindowMs;
   if (config.upstashUrl && config.upstashToken) {
     const bucket = Math.floor(Date.now() / windowMs);
-    const shared = await upstashIncr(
-      config.upstashUrl,
-      config.upstashToken,
-      `agenc-moderation:${key}:${bucket}`,
-      windowMs,
-    );
+    const shared =
+      Date.now() < storePausedUntil
+        ? null
+        : await upstashIncr(
+            config.upstashUrl,
+            config.upstashToken,
+            `agenc-moderation:${key}:${bucket}`,
+            windowMs,
+          );
     if (shared !== null) {
       if (shared <= limit) return null;
       const endsAt = (bucket + 1) * windowMs;
@@ -166,20 +178,32 @@ async function count(
       if (reached.size > MAX_WINDOWS) reached.delete(reached.keys().next().value!);
       return { retryAfterSeconds: secondsUntil(endsAt) };
     }
-    if (exact) return { retryAfterSeconds: 2, storeError: true };
+    if (Date.now() >= storePausedUntil) storePausedUntil = Date.now() + STORE_PAUSE_MS;
+    if (exact) return { retryAfterSeconds: STORE_PAUSE_MS / 1_000, storeError: true };
   }
   const local = localIncr(key, windowMs);
   return local.count > limit ? { retryAfterSeconds: secondsUntil(local.resetAt) } : null;
 }
 
-/** A place for one piece of costly work on `subject` (a task or listing) in its lane. */
-export async function laneLimit(config: ServiceConfig, lane: Lane, subject: string): Promise<RateDecision> {
-  const exact = lane === "paid";
-  for (const [key, limit, deniedBy] of [
+/** A place for one piece of costly work on `subject` (a task or listing) in its lane, asked for from `ip`. */
+export async function laneLimit(
+  config: ServiceConfig,
+  lane: Lane,
+  subject: string,
+  ip: string,
+): Promise<RateDecision> {
+  const counts = [
+    [`${lane}:ip:${addressKey(ip)}`, config.rateLimitPerIp, "ip"],
     [`${lane}:${subject}`, PER_SUBJECT, "subject"],
     [lane, config.rateLimitGlobal, "global"],
-  ] as const) {
-    const denied = await count(config, key, limit, exact);
+  ] as const;
+  // Nothing is counted for a request that one of them refuses anyway.
+  for (const [key, , deniedBy] of counts) {
+    const until = closedUntil(key);
+    if (until !== null) return { allowed: false, retryAfterSeconds: secondsUntil(until), deniedBy };
+  }
+  for (const [key, limit, deniedBy] of counts) {
+    const denied = await count(config, key, limit, lane === "paid");
     if (denied) {
       return {
         allowed: false,
@@ -218,7 +242,7 @@ export function clientIp(request: Request): string {
 export function addressKey(ip: string): string {
   const v4 = /^(?:::ffff:)?(\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?$/i.exec(ip);
   if (v4) return v4[1]!;
-  if (!ip.includes(":")) return ip;
+  if (ip.length > 60 || !ip.includes(":")) return ip.slice(0, 60);
   const [head = "", tail] = ip.replace(/^\[|\].*$|%.*$/g, "").toLowerCase().split("::");
   const left = head ? head.split(":") : [];
   const right = tail ? tail.split(":") : [];
@@ -231,4 +255,5 @@ export function addressKey(ip: string): string {
 export function __resetRateLimiterForTests(): void {
   localWindows.clear();
   reached.clear();
+  storePausedUntil = 0;
 }

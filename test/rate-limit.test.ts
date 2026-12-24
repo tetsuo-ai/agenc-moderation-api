@@ -68,6 +68,7 @@ describe("rate limiter (in-memory, no Upstash)", () => {
     ["[2001:db8:1:2::1]:443", "2001:db8:1:2::/64"],
     ["fe80::1%eth0", "fe80:0:0:0::/64"],
     ["unknown", "unknown"],
+    ["y".repeat(70), "y".repeat(60)],
   ])("counts %s as %s", (ip, key) => {
     expect(addressKey(ip)).toBe(key);
   });
@@ -91,7 +92,7 @@ describe("a configured shared store that errors holds back what this service pay
   it("denies (does NOT silently fall back to per-instance) when Upstash is unreachable", async () => {
     // Simulate Upstash outage: the pipeline fetch always rejects.
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
-    const decision = await laneLimit(withUpstash, "paid", "task");
+    const decision = await laneLimit(withUpstash, "paid", "task", "203.0.113.7");
     expect(decision.allowed).toBe(false);
     expect(decision.deniedBy).toBe("shared-store-error");
   });
@@ -101,7 +102,7 @@ describe("a configured shared store that errors holds back what this service pay
       "fetch",
       vi.fn().mockResolvedValue(new Response("nope", { status: 500 })),
     );
-    const decision = await laneLimit(withUpstash, "paid", "task");
+    const decision = await laneLimit(withUpstash, "paid", "task", "203.0.113.7");
     expect(decision.allowed).toBe(false);
     expect(decision.deniedBy).toBe("shared-store-error");
   });
@@ -109,19 +110,36 @@ describe("a configured shared store that errors holds back what this service pay
   it("goes on under this instance's own count for work the caller pays for", async () => {
     vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("network down")));
     const config = { ...withUpstash, rateLimitGlobal: 2 };
-    expect((await laneLimit(config, "new", "task-1")).allowed).toBe(true);
-    expect((await laneLimit(config, "new", "task-2")).allowed).toBe(true);
-    expect((await laneLimit(config, "new", "task-3")).deniedBy).toBe("global");
-    expect((await laneLimit(config, "other", "task-3")).allowed).toBe(true);
+    expect((await laneLimit(config, "new", "task-1", "203.0.113.1")).allowed).toBe(true);
+    expect((await laneLimit(config, "new", "task-2", "203.0.113.2")).allowed).toBe(true);
+    expect((await laneLimit(config, "new", "task-3", "203.0.113.3")).deniedBy).toBe("global");
+    expect((await laneLimit(config, "other", "task-3", "203.0.113.3")).allowed).toBe(true);
+  });
+
+  it("does not wait for a store that just failed, and asks it again after five seconds", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 });
+    try {
+      const fetchMock = vi.fn().mockRejectedValue(new Error("network down"));
+      vi.stubGlobal("fetch", fetchMock);
+      for (let n = 0; n < 10; n += 1) await laneLimit(withUpstash, "new", `task-${n}`, `203.0.113.${n}`);
+      expect((await laneLimit(withUpstash, "paid", "task", "203.0.113.7")).deniedBy).toBe("shared-store-error");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      vi.setSystemTime(Date.now() + 5_000);
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify([{ result: 1 }, { result: 1 }])));
+      expect((await laneLimit(withUpstash, "paid", "task", "203.0.113.7")).allowed).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("allows within limit when Upstash returns a healthy count", async () => {
-    // A fresh Response per call — a place is counted twice (the subject's and the lane's).
+    // A fresh Response per call — a place is counted three times (the address's, the subject's and the lane's).
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify([{ result: 1 }, { result: 1 }]), { status: 200 })),
     );
-    const decision = await laneLimit(withUpstash, "paid", "task");
+    const decision = await laneLimit(withUpstash, "paid", "task", "203.0.113.7");
     expect(decision.allowed).toBe(true);
   });
 });

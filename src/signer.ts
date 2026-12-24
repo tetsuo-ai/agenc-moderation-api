@@ -821,7 +821,7 @@ function admission(deps: AttestDeps, subject: string, lane: () => Lane): () => P
  * remembered by its hash and address. The registry's copy of a text the chain
  * names is an ordinary read; any other address is costly work.
  */
-function resolveSpec(
+async function resolveSpec(
   deps: AttestDeps,
   recent: RecentReads,
   admit: () => Promise<void>,
@@ -832,10 +832,11 @@ function resolveSpec(
   const registry = deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL;
   const fromRegistry =
     lane === "named" && params.specUri.trim() === jobSpecRegistryObjectUrl(registry, params.targetHashHex);
-  return recent.fetched.get(`${params.targetHashHex} ${params.specUri}`, async () => {
-    if (!fromRegistry) await admit();
-    return resolveSpecAgainstHash({ ...params, fromRegistry });
-  });
+  // Only what the address itself answers is remembered for others: neither a
+  // place that this request did not get, nor a slot that was not free for it.
+  const key = `${fromRegistry ? "registry" : "address"} ${params.targetHashHex} ${params.specUri}`;
+  if (!fromRegistry && !recent.fetched.has(key)) await admit();
+  return recent.fetched.get(key, () => resolveSpecAgainstHash({ ...params, fromRegistry }));
 }
 
 /** The hash a pre-pin request is for: the declared one, else the inline spec's own. */

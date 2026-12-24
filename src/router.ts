@@ -186,11 +186,11 @@ function gatePost(config: ServiceConfig, request: Request): Response | null {
 
 /* ------------------------------- handlers -------------------------------- */
 
-function attestDeps(config: ServiceConfig, recent: RecentReads): AttestDeps {
+function attestDeps(config: ServiceConfig, recent: RecentReads, ip: string): AttestDeps {
   return {
     recent,
     admit: async (lane, subject) => {
-      const { deniedBy, retryAfterSeconds } = await laneLimit(config, lane, subject);
+      const { deniedBy, retryAfterSeconds } = await laneLimit(config, lane, subject, ip);
       if (deniedBy) throw new LimitReachedError(LIMIT_WORDS[deniedBy], retryAfterSeconds);
     },
     rpcUrl: config.rpcUrl,
@@ -522,7 +522,7 @@ export function createModerationApi(configOverride?: Partial<ServiceConfig>): Fe
         if (recent?.rpcUrl !== config.rpcUrl) {
           recent = { rpcUrl: config.rpcUrl, reads: new RecentReads(config.rpcUrl) };
         }
-        const deps = attestDeps(config, recent.reads);
+        const deps = attestDeps(config, recent.reads, clientIp(request));
         const key = createHash("sha256").update(`${path}\n${raw}`).digest("hex");
         return json(await answers.get(key, async () => handler(deps, parseBody(raw))));
       }
