@@ -34,7 +34,6 @@ import { loadConfig, type ServiceConfig } from "./config.js";
 import {
   addressLimit,
   clientIp,
-  countMiss,
   laneLimit,
   limiterMode,
   type RateDecision,
@@ -197,6 +196,7 @@ function attestDeps(config: ServiceConfig, recent: RecentReads, ip: string): Att
     attestationTtlSeconds: config.attestationTtlSeconds,
     jobSpecRegistryUrl: config.jobSpecRegistryUrl,
     jobSpecRegistryToken: config.jobSpecRegistryToken,
+    jobSpecStores: config.jobSpecStores,
     requesterPays: config.requesterPays,
   };
 }
@@ -212,7 +212,8 @@ function payerField(body: Record<string, unknown>): string | undefined {
 }
 
 type Answer = Record<string, unknown>;
-type PostHandler = (deps: AttestDeps, body: Record<string, unknown>) => Promise<Answer>;
+type Body = Record<string, unknown>;
+type PostHandler = (deps: AttestDeps, body: Body) => Promise<Answer>;
 
 const handleListings: PostHandler = async (deps, body) => {
   const listing = optionalString(body.listing) ?? optionalString(body.listingPda);
@@ -351,10 +352,23 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
   };
 };
 
-const POST_HANDLERS: Record<string, PostHandler> = {
-  "/v1/moderation/listings": handleListings,
-  "/v1/moderation/tasks": handleTasks,
-  "/api/task-moderation/attest": handleCompatAttest,
+/**
+ * Each endpoint with the question whether a request says which text it is
+ * about. Without that it asks about whatever the chain says now, which can
+ * change, so its answer is not kept for the next one.
+ */
+const POST_HANDLERS: Record<string, { handle: PostHandler; namesText: (body: Body) => boolean }> = {
+  "/v1/moderation/listings": {
+    handle: handleListings,
+    namesText: (body) => optionalObject(body.spec) !== undefined,
+  },
+  "/v1/moderation/tasks": {
+    handle: handleTasks,
+    namesText: (body) =>
+      optionalObject(body.spec) !== undefined || optionalString(body.jobSpecHash) !== undefined,
+  },
+  // Refuses a request without the hash of its text.
+  "/api/task-moderation/attest": { handle: handleCompatAttest, namesText: () => true },
 };
 
 /** Constant-time comparison of two strings (false when the lengths differ). */
@@ -449,6 +463,7 @@ async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
     jobSpecRegistry: {
       url: config.jobSpecRegistryUrl,
       pinCredential: config.jobSpecRegistryToken ? "registry-token" : "wallet-upload-ticket",
+      stores: config.jobSpecStores,
     },
     apiKeyRequired: config.apiKeys.length > 0,
     rateLimit: {
@@ -512,8 +527,8 @@ export function createModerationApi(configOverride?: Partial<ServiceConfig>): Fe
       }
 
       if (request.method === "POST") {
-        const handler = Object.hasOwn(POST_HANDLERS, path) ? POST_HANDLERS[path] : undefined;
-        if (!handler) {
+        const endpoint = Object.hasOwn(POST_HANDLERS, path) ? POST_HANDLERS[path] : undefined;
+        if (!endpoint) {
           return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
         }
         const gate = gatePost(config, request);
@@ -523,15 +538,15 @@ export function createModerationApi(configOverride?: Partial<ServiceConfig>): Fe
           recent = { rpcUrl: config.rpcUrl, reads: new RecentReads(config.rpcUrl) };
         }
         const deps = attestDeps(config, recent.reads, clientIp(request));
+        const body = parseBody(raw);
+        const answer = async () => endpoint.handle(deps, body);
+        if (!endpoint.namesText(body)) return json(await answer());
         const key = createHash("sha256").update(`${path}\n${raw}`).digest("hex");
-        return json(await answers.get(key, async () => handler(deps, parseBody(raw))));
+        return json(await answers.get(key, answer));
       }
 
       return errorJson(405, "Method not allowed.");
     } catch (error) {
-      if (error instanceof ModerationRejectError && error.httpStatus === 404) {
-        countMiss(config, clientIp(request));
-      }
       return attestErrorResponse(error);
     }
   };

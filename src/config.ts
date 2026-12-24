@@ -4,7 +4,7 @@
  * (minus secrets) at `GET /v1/info`.
  */
 
-import { DEFAULT_JOB_SPEC_REGISTRY_URL } from "./retrievability.js";
+import { DEFAULT_JOB_SPEC_REGISTRY_URL, DEFAULT_JOB_SPEC_STORES } from "./retrievability.js";
 
 export interface ServiceConfig {
   /** Solana RPC endpoint the service reads state from and sends attest txs to. */
@@ -23,6 +23,12 @@ export interface ServiceConfig {
    * moderation signer key (an off-chain signature — no transaction).
    */
   jobSpecRegistryToken: string | null;
+  /**
+   * Stores that keep every text under its own hash: https addresses with
+   * `{hash}` in them. A text that lies there counts as retrievable like one at
+   * the registry. Default: the store agenc.ag publishes to.
+   */
+  jobSpecStores: readonly string[];
   /**
    * Attestation TTL in seconds. `expires_at = recordedAt + ttl`; 0 disables
    * expiry (matches the historical first-party behavior). Default 30 days.
@@ -97,6 +103,16 @@ function nonEmpty(value: string | undefined): string | null {
   return trimmed ? trimmed : null;
 }
 
+/** Addresses with one `{hash}` each. Unset: the default. Empty: none. */
+function storesEnv(name: string): readonly string[] {
+  return (
+    process.env[name]
+      ?.split(",")
+      .map((store) => store.trim())
+      .filter((store) => /^https:\/\/[^{}\s]+\{hash\}[^{}\s]*$/.test(store)) ?? DEFAULT_JOB_SPEC_STORES
+  );
+}
+
 export const DEFAULT_ATTESTATION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 
 export function loadConfig(): ServiceConfig {
@@ -105,6 +121,7 @@ export function loadConfig(): ServiceConfig {
     cluster: nonEmpty(process.env.CLUSTER_LABEL) ?? "mainnet",
     jobSpecRegistryUrl: nonEmpty(process.env.JOB_SPEC_REGISTRY_URL) ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     jobSpecRegistryToken: nonEmpty(process.env.JOB_SPEC_REGISTRY_TOKEN),
+    jobSpecStores: storesEnv("JOB_SPEC_STORES"),
     attestationTtlSeconds: intEnv(
       "ATTESTATION_TTL_SECONDS",
       DEFAULT_ATTESTATION_TTL_SECONDS,

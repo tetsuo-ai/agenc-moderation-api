@@ -13,8 +13,10 @@
  *
  *  1. ALREADY RETRIEVABLE — GET `<registry>/api/job-specs/<hash>` returns 200
  *     with hash-matching content (`JOB_SPEC_REGISTRY_URL`, default the
- *     official marketplace registry). This is the agenc.ag / kit
- *     `tasks create-reviewed-public` shape, which always publishes first.
+ *     official marketplace registry), or a store that keeps texts under their
+ *     own hash does (`JOB_SPEC_STORES`, default the one agenc.ag publishes to).
+ *     This is the agenc.ag / AgenC wallet / kit `tasks create-reviewed-public`
+ *     shape, which always publishes first.
  *  2. RETRIEVABLE AT THE CALLER'S URI — an https `specUri` (or the on-chain
  *     spec/job-spec URI) serves bytes that hash-match. UNTRUSTED INPUT: fetched
  *     only through the SSRF-guarded pinned-address fetcher.
@@ -41,6 +43,16 @@ import type { Recent } from "./recent.js";
 /** The official marketplace job-spec registry (operator-overridable). */
 export const DEFAULT_JOB_SPEC_REGISTRY_URL = "https://marketplace.agenc.tech";
 
+/**
+ * Stores that keep every text under its own hash, like the registry
+ * (operator-overridable). The default is the one agenc.ag publishes to: the
+ * AgenC wallet puts its requests and descriptions there before it asks for a
+ * check.
+ */
+export const DEFAULT_JOB_SPEC_STORES: readonly string[] = [
+  "https://hppmdbethfb8gze5.public.blob.vercel-storage.com/job-specs/{hash}.json",
+];
+
 const REGISTRY_PATH = "/api/job-specs";
 const UPLOAD_TICKET_PATH = "/api/job-spec-upload-tickets";
 const REGISTRY_TIMEOUT_MS = 10_000;
@@ -57,14 +69,19 @@ export interface SpecRetrievability {
   specRegistryUri: string;
 }
 
+/** The address that serves a text under its own hash, or why none does. */
+export type PublishedCopy = { address: string } | { failures: string[] };
+
 /** Test seams — production callers omit this and get real network. */
 export interface RetrievabilityDeps {
   /** Used for the operator-configured registry base (trusted). */
   fetchImpl?: typeof fetch;
   /** Used for caller/on-chain URIs (untrusted → SSRF-guarded by default). */
   fetchSpecBody?: (uri: string) => Promise<{ text: string; sha256: string }>;
-  /** What the registry said about a hash a moment ago (null: it serves the spec). */
-  registry?: Recent<string | null>;
+  /** Where a text was found under its own hash a moment ago, by that hash. */
+  published?: Recent<PublishedCopy>;
+  /** The other addresses that served a spec, as `<hash> <address>`. */
+  elsewhere?: Recent<true>;
   /** Called before a caller's URI is fetched or anything is written to the registry. */
   beforeWork?: () => Promise<void>;
 }
@@ -103,6 +120,20 @@ export function jobSpecRegistryObjectUrl(registryUrl: string, hashHex: string): 
   url.search = "";
   url.hash = "";
   return url.toString();
+}
+
+/**
+ * Where a text with this hash lies when it is published: one address at the
+ * registry and one in each store. The operator chose the places and the hash
+ * the rest, so asking them is an ordinary read.
+ */
+export function publishedAddresses(
+  registryUrl: string,
+  stores: readonly string[],
+  hashHex: string,
+): string[] {
+  const hash = hashHex.toLowerCase();
+  return [jobSpecRegistryObjectUrl(registryUrl, hash), ...stores.map((store) => store.replace("{hash}", hash))];
 }
 
 /** Upload-ticket minting URL for a registry base (kit URL semantics). */
@@ -191,17 +222,17 @@ async function contentMatchesHash(text: string, target: string): Promise<boolean
 }
 
 /**
- * The text the registry serves at one of its own addresses. The base is the
- * operator's, so this needs neither the guard for strangers' hosts nor one of
- * its few slots. @throws when there is none or it cannot be read.
+ * The text at one of the {@link publishedAddresses}. The place is the
+ * operator's choice, so this needs neither the guard for strangers' hosts nor
+ * one of its few slots. @throws when there is none or it cannot be read.
  */
-export async function readRegistryObject(objectUrl: string): Promise<string> {
-  const response = await fetch(objectUrl, {
+export async function readPublished(address: string): Promise<string> {
+  const response = await fetch(address, {
     redirect: "manual",
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
   });
-  if (response.status !== 200) throw new Error(`the registry answered ${response.status}`);
+  if (response.status !== 200) throw new Error(`the server answered ${response.status}`);
   return readRegistryBody(response);
 }
 
@@ -310,10 +341,11 @@ async function tryPinToRegistry(params: {
   registryUrl: string;
   registryToken: string | null;
   targetHashHex: string;
-  payload: Record<string, unknown>;
+  payload: Record<string, unknown> | null;
   moderator: TransactionSigner | null;
   fetchImpl: typeof fetch;
 }): Promise<SpecRetrievability | { failed: string }> {
+  if (params.payload === null) return { failed: "pin skipped: the request did not carry the payload" };
   let canonicalHex: string;
   try {
     canonicalHex = (await values.canonicalJobSpecHash(params.payload)).hex.toLowerCase();
@@ -410,10 +442,12 @@ export interface EnsureSpecRetrievableParams {
   registryUrl: string;
   /** Operator registry write token, when provisioned (else wallet tickets). */
   registryToken: string | null;
+  /** Stores with `{hash}` in their address (operator-configured, trusted). */
+  stores?: readonly string[];
   /** The hash the attestation binds to, lowercase hex. */
   targetHashHex: string;
-  /** The exact hash-verified payload that was scanned. */
-  payload: Record<string, unknown>;
+  /** The exact hash-verified payload that was scanned; null when it was fetched (`resolvedFromUri`). */
+  payload: Record<string, unknown> | null;
   /** Caller/on-chain URIs worth checking (non-https entries are skipped). */
   candidateUris?: readonly (string | undefined)[];
   /**
@@ -428,25 +462,26 @@ export interface EnsureSpecRetrievableParams {
   what: string;
 }
 
-/** Null when the registry serves content that hashes to `target`, else why not. */
-async function missingAtRegistry(
-  objectUrl: string,
+/** Null when a published address serves content that hashes to `target`, else why not. */
+async function missingAt(
+  address: string,
   target: string,
   fetchImpl: typeof fetch,
 ): Promise<string | null> {
+  const { host } = new URL(address);
   try {
-    const response = await fetchImpl(objectUrl, {
+    const response = await fetchImpl(address, {
       method: "GET",
       redirect: "manual",
       headers: { accept: "application/json" },
       signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
     });
-    if (response.status !== 200) return `registry GET returned ${response.status}`;
+    if (response.status !== 200) return `${host} answered ${response.status}`;
     return (await contentMatchesHash(await readRegistryBody(response), target))
       ? null
-      : "the registry object exists but does not hash-match the spec";
+      : `the object at ${host} does not hash-match the spec`;
   } catch {
-    return "registry GET failed";
+    return `${host} could not be read`;
   }
 }
 
@@ -471,24 +506,39 @@ export async function ensureSpecRetrievable(
 
   const failures: string[] = [];
 
-  // 1. Already retrievable at the registry.
-  const objectUrl = jobSpecRegistryObjectUrl(params.registryUrl, target);
-  const ask = () => missingAtRegistry(objectUrl, target, fetchImpl);
-  const missing = await (deps.registry ? deps.registry.get(target, ask) : ask());
-  if (missing === null) return { retrievable: true, pinned: false, specRegistryUri: objectUrl };
-  failures.push(missing);
-  await deps.beforeWork?.();
+  const candidates = [...new Set((params.candidateUris ?? []).map((uri) => uri?.trim() ?? ""))].filter(
+    (uri) => /^https:\/\//i.test(uri),
+  );
+
+  // 1. Already published under its own hash: where the caller says first, then
+  //    at the registry and in the other stores.
+  const published = publishedAddresses(params.registryUrl, params.stores ?? [], target);
+  const objectUrl = published[0]!;
+  const find = async (): Promise<PublishedCopy> => {
+    const missing: string[] = [];
+    for (const address of new Set([...candidates.filter((uri) => published.includes(uri)), ...published])) {
+      const why = await missingAt(address, target, fetchImpl);
+      if (why === null) return { address };
+      missing.push(why);
+    }
+    return { failures: missing };
+  };
+  const copy = await (deps.published ? deps.published.get(target, find) : find());
+  if ("address" in copy) return { retrievable: true, pinned: false, specRegistryUri: copy.address };
+  failures.push(...copy.failures);
 
   // 2. Retrievable at the caller's (or on-chain) https URI — untrusted input,
   //    fetched through the SSRF guard.
-  const candidates = [...new Set(params.candidateUris ?? [])].filter(
-    (uri): uri is string => typeof uri === "string" && /^https:\/\//i.test(uri.trim()),
-  );
-  for (const uri of candidates) {
+  const others = candidates.filter((uri) => !published.includes(uri));
+  const known = others.find((uri) => deps.elsewhere?.has(`${target} ${uri}`));
+  if (known !== undefined) return { retrievable: true, pinned: false, specRegistryUri: known };
+  await deps.beforeWork?.();
+  for (const uri of others) {
     try {
-      const body = await fetchSpec(uri.trim());
+      const body = await fetchSpec(uri);
       if (body.sha256.toLowerCase() === target || (await contentMatchesHash(body.text, target))) {
-        return { retrievable: true, pinned: false, specRegistryUri: uri.trim() };
+        void deps.elsewhere?.renew(`${target} ${uri}`, async () => true);
+        return { retrievable: true, pinned: false, specRegistryUri: uri };
       }
       failures.push(`${uri} serves content that does not hash-match`);
     } catch (error) {
@@ -505,7 +555,10 @@ export async function ensureSpecRetrievable(
     moderator: params.moderator,
     fetchImpl,
   });
-  if (!("failed" in pin)) return pin;
+  if (!("failed" in pin)) {
+    void deps.published?.renew(target, async () => ({ address: objectUrl }));
+    return pin;
+  }
   failures.push(pin.failed);
 
   throw new SpecNotRetrievableError(

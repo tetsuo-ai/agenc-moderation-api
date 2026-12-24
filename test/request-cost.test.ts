@@ -5,11 +5,11 @@
  */
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ListingState, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
-import { __resetRateLimiterForTests, MISSES_PER_ADDRESS, PER_SUBJECT } from "../src/rate-limit.js";
+import { findTaskModerationPda, ListingState, TaskStatus, values } from "@tetsuo-ai/marketplace-sdk";
+import { __resetRateLimiterForTests, addressLimit, laneLimit, PER_SUBJECT } from "../src/rate-limit.js";
 import { createModerationApi } from "../src/router.js";
-import type { ServiceConfig } from "../src/config.js";
-import { FakeNetwork, REGISTRY, RPC, someAddress, STORE } from "./fake-network.js";
+import { loadConfig, type ServiceConfig } from "../src/config.js";
+import { FakeNetwork, REGISTRY, RPC, someAddress, STORE, TEXTS } from "./fake-network.js";
 
 const CREATOR = someAddress(900_001);
 const SPEC = { kind: "agenc.marketplace.jobSpec", title: "Summarize three research papers" };
@@ -28,7 +28,8 @@ let clients = 0;
 
 function api(config: Partial<ServiceConfig> = {}) {
   return createModerationApi({
-    rpcUrl: RPC, jobSpecRegistryUrl: REGISTRY, jobSpecRegistryToken: null, attestationTtlSeconds: 3_600,
+    rpcUrl: RPC, jobSpecRegistryUrl: REGISTRY, jobSpecRegistryToken: null, jobSpecStores: [TEXTS],
+    attestationTtlSeconds: 3_600,
     rateLimitPerIp: 6, rateLimitGlobal: 5, rateLimitWindowMs: 60_000,
     upstashUrl: STORE, upstashToken: "test", requesterPays: true, apiKeys: [],
     ...config,
@@ -45,13 +46,17 @@ function post(body: unknown, { path = "/v1/moderation/tasks", ip = "" } = {}): R
   });
 }
 
-/** A posted request as the AgenC wallet makes it: the task's description carries the hash. */
-async function postedJob(n: number, spec: Record<string, unknown> = { ...SPEC, job: n }) {
-  const { hex, bytes } = await net.publish(spec);
+/**
+ * A posted request as the AgenC wallet makes it: the text is published in its
+ * store, not at the registry, and the task's description carries the hash.
+ */
+async function postedJob(n: number, fields: { createdAt?: bigint } = {}) {
+  const spec = { ...SPEC, job: n };
+  const { hex, bytes, uri } = await net.publish(spec, net.texts);
   const description = new Uint8Array(64);
   description.set(bytes);
-  const task = net.task(someAddress(n), { creator: CREATOR, description });
-  return { task, jobSpecHash: hex, spec, specUri: `${REGISTRY}/api/job-specs/${hex}`, payer: CREATOR };
+  const task = net.task(someAddress(n), { creator: CREATOR, description, ...fields });
+  return { task, jobSpecHash: hex, spec, specUri: uri, payer: CREATOR };
 }
 
 /** A task that names no text on chain, with a spec nobody published. */
@@ -92,6 +97,8 @@ describe("cheap checks come first", () => {
         [post({ task: "1".repeat(31) + "zz", spec: SPEC, payer: CREATOR }), 400],
         [post({ task: job.task, jobSpecHash: "zz", payer: CREATOR }), 400],
         [post({ task: job.task, jobSpecHash: job.jobSpecHash, spec: SPEC, payer: CREATOR }), 422],
+        [post({ task: job.task, jobSpecHash: job.jobSpecHash, payer: CREATOR }), 400],
+        [post({ task: job.task, jobSpecHash: job.jobSpecHash, specUri: "http://store.test/", payer: CREATOR }), 422],
         [post({ task: job.task, jobSpecHash: job.jobSpecHash, spec: job.spec }), 402],
         [post({ listing: "xx" }, { path: "/v1/moderation/listings" }), 400],
         [post({ taskPda: job.task }, { path: "/api/task-moderation/attest" }), 400],
@@ -196,17 +203,23 @@ describe("a job has to exist and wait for a check", () => {
     expect((await handler(post(await postedJob(1)))).status).toBe(200);
   });
 
-  it("lets one address ask about a few tasks that do not exist", async () => {
+  it("does not close an address because of tasks that do not exist", async () => {
+    // A shop's server or a relay sends the requests of many people from one address.
     const handler = api({ rateLimitPerIp: 100 });
     const ip = "203.0.113.7";
-    const statuses: number[] = [];
     for (let n = 0; n < 20; n += 1) {
       const request = post({ task: someAddress(5_000 + n), spec: SPEC, payer: CREATOR }, { ip });
-      statuses.push((await handler(request)).status);
+      expect((await handler(request)).status).toBe(404);
     }
-    expect(statuses).toEqual([...Array(MISSES_PER_ADDRESS).fill(404), ...Array(20 - MISSES_PER_ADDRESS).fill(429)]);
-    expect(net.calls).toEqual({ getAccountInfo: MISSES_PER_ADDRESS });
-    expect((await handler(post(await postedJob(1)))).status).toBe(200);
+    expect((await handler(post(await postedJob(1), { ip }))).status).toBe(200);
+  });
+
+  it("reads no more of an account than its own are large", async () => {
+    const handler = api();
+    net.put(someAddress(1), new Uint8Array(1_000_000));
+    expect((await handler(post({ task: someAddress(1), spec: SPEC, payer: CREATOR }))).status).toBe(404);
+    expect((await handler(post(await postedJob(2)))).status).toBe(200);
+    expect(net.largest).toBeLessThanOrEqual(2_048);
   });
 
   it("finds a task that was created a moment after it was first asked for", async () => {
@@ -263,7 +276,8 @@ describe("the same facts are read once", () => {
     const once = { ...net.calls };
     expect(once.simulateTransaction).toBe(1);
     expect(once.getLatestBlockhash).toBe(1);
-    expect(once["registry GET"]).toBe(1);
+    expect(once["texts GET"]).toBe(1);
+    expect(once["registry GET"]).toBeUndefined();
     expect(once.store).toBeUndefined();
     const bodies = new Set(await Promise.all(first.map((answer) => answer.text())));
     expect(bodies.size).toBe(1);
@@ -302,9 +316,139 @@ describe("the same facts are read once", () => {
     expect(prices.size).toBe(38);
     expect(net.calls).toEqual(once);
   });
+
+  it("measures what a payment consumes once in five minutes, and again when the deposit changes", async () => {
+    const handler = api();
+    const job = { ...(await postedJob(1)), computeBudget: budget(1) };
+    for (let minute = 0; minute < 5; minute += 1) {
+      vi.setSystemTime(Date.now() + 55_000);
+      expect((await handler(post(job))).status).toBe(200);
+    }
+    expect(net.calls.simulateTransaction).toBe(1);
+    // The approval has landed: its record exists, and renewing it takes no deposit.
+    const [record] = await findTaskModerationPda({
+      task: job.task, jobSpecHash: values.hexToBytes(job.jobSpecHash), moderator: net.moderator,
+    });
+    net.put(record, new Uint8Array(234));
+    vi.setSystemTime(Date.now() + 16_000);
+    const renewed = await handler(post(job));
+    expect(await renewed.json()).toMatchObject({ payment: { depositLamports: "0" } });
+    expect(net.calls.simulateTransaction).toBe(2);
+  });
 });
 
-describe("the registry's own copy is an ordinary read for a text the chain names", () => {
+describe("a listing's words can change", () => {
+  const path = "/v1/moderation/listings";
+
+  async function listed(title: string) {
+    const { bytes, uri, hex } = await net.publish({ ...SPEC, title }, net.texts);
+    net.listing(someAddress(1), {
+      specHash: bytes, specUri: uri, authority: CREATOR, updatedAt: BigInt(Math.floor(Date.now() / 1000)),
+    });
+    return { spec: { ...SPEC, title }, hex };
+  }
+
+  it("checks new words against the chain of now, also when the old ones were just read", async () => {
+    const handler = api();
+    const old = await listed("The first words");
+    expect((await handler(post({ listing: someAddress(1), spec: old.spec, payer: CREATOR }, { path }))).status).toBe(200);
+    const next = await listed("The second words");
+    const answer = await handler(post({ listing: someAddress(1), spec: next.spec, payer: CREATOR }, { path }));
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toMatchObject({ specHash: next.hex });
+    vi.setSystemTime(Date.now() + 16_000);
+    expect((await handler(post({ listing: someAddress(1), spec: old.spec, payer: CREATOR }, { path }))).status).toBe(422);
+  });
+
+  it.each([
+    ["nothing", {}],
+    ["null", { spec: null }],
+    ["a hash this endpoint does not read", { jobSpecHash: "ab".repeat(32) }],
+  ])("approves the words of now when a request sends %s for a text", async (_name, extra) => {
+    const handler = api();
+    const request = () => post({ listing: someAddress(1), payer: CREATOR, ...extra }, { path });
+    const old = await listed("The first words");
+    expect(await (await handler(request())).json()).toMatchObject({ verdict: "clean", specHash: old.hex });
+    const next = await listed("The second words");
+    expect(await (await handler(request())).json()).toMatchObject({ verdict: "clean", specHash: next.hex });
+  });
+});
+
+describe("a text published under its own hash is an ordinary read when the chain names it", () => {
+  it("asks for a posted job's text only where the wallet published it", async () => {
+    const handler = api();
+    const job = await postedJob(1);
+    for (let price = 1; price < 20; price += 1) {
+      const answer = await handler(post({ ...job, computeBudget: budget(price) }));
+      expect(await answer.json()).toMatchObject({ verdict: "clean", pinned: false, specRegistryUri: job.specUri });
+    }
+    expect(net.calls["texts GET"]).toBe(1);
+    expect(net.calls["registry GET"]).toBeUndefined();
+    expect(net.calls.store).toBeUndefined();
+  });
+
+  it("needs no place in a ceiling for it, whatever address a request brings along", async () => {
+    // The ceiling is one: any request that needed a place would use it up.
+    const handler = api({ rateLimitGlobal: 1 });
+    const jobs = await Promise.all(Array.from({ length: 6 }, (_, n) => postedJob(n, n % 2 ? {} : { createdAt: 1n })));
+    for (let n = 0; n < 60; n += 1) {
+      const job = jobs[n % 6]!;
+      const variant = [
+        { ...job, note: n },
+        { ...job, specUri: `https://elsewhere.test/${n}.json` },
+        { ...job, specUri: undefined, note: n },
+        { task: job.task, jobSpecHash: job.jobSpecHash, specUri: job.specUri, payer: CREATOR, note: n },
+        { task: job.task, jobSpecHash: job.jobSpecHash, specUri: `https://elsewhere.test/${n}`, payer: CREATOR },
+      ][n % 5];
+      expect((await handler(post(variant))).status).toBe(200);
+    }
+    expect(net.calls.store).toBeUndefined();
+    expect((await handler(post(await postedJob(100)))).status).toBe(200);
+  });
+
+  it("reads each published text once, however many are asked for in turn", async () => {
+    const handler = api({ rateLimitGlobal: 1 });
+    const jobs = await Promise.all(Array.from({ length: 40 }, (_, n) => postedJob(n)));
+    for (let round = 0; round < 5; round += 1) {
+      const answers = await Promise.all(jobs.map(({ task, jobSpecHash, specUri, payer }) =>
+        handler(post({ task, jobSpecHash, specUri, payer, round }))));
+      expect(new Set(answers.map((answer) => answer.status))).toEqual(new Set([200]));
+    }
+    expect(net.calls["texts GET"]).toBe(40);
+    expect(net.calls["registry GET"]).toBeUndefined();
+  });
+
+  it("looks for a text that is published nowhere once in two seconds", async () => {
+    const handler = api();
+    const job = await postedJob(1);
+    net.texts.clear();
+    const { task, jobSpecHash, specUri, payer } = job;
+    for (let n = 0; n < 30; n += 1) {
+      const uri = n % 2 ? specUri : `${REGISTRY}/api/job-specs/${jobSpecHash}`;
+      expect((await handler(post({ task, jobSpecHash, specUri: uri, payer, note: n }))).status).toBe(502);
+    }
+    expect(net.calls["texts GET"]).toBe(1);
+    expect(net.calls["registry GET"]).toBe(1);
+    expect(net.calls.store).toBeUndefined();
+    net.texts.set(jobSpecHash, job.spec);
+    vi.setSystemTime(Date.now() + 2_001);
+    expect((await handler(post({ task, jobSpecHash, specUri, payer, note: 31 }))).status).toBe(200);
+  });
+
+  it("knows an address elsewhere that served the text, and needs one place for it", async () => {
+    const handler = api({ rateLimitGlobal: 1 });
+    const { bytes } = await values.canonicalJobSpecHash(SPEC);
+    const description = new Uint8Array(64);
+    description.set(bytes, 32);
+    const task = net.task(someAddress(1), { creator: CREATOR, description });
+    const job = { task, spec: SPEC, specUri: "https://elsewhere.test/spec.json", payer: CREATOR };
+    for (let price = 1; price < 20; price += 1) {
+      const answer = await handler(post({ ...job, computeBudget: budget(price) }));
+      expect(await answer.json()).toMatchObject({ verdict: "clean", specRegistryUri: job.specUri });
+    }
+    expect(net.calls.store).toBe(3);
+  });
+
   it("reads a listing's spec there once, without a place in a ceiling", async () => {
     const handler = api();
     const { hex, bytes } = await net.publish(SPEC);
@@ -343,7 +487,31 @@ describe("the registry's own copy is an ordinary read for a text the chain names
   });
 });
 
+describe("one call that hangs", () => {
+  it("is given up by everyone who waits for it, and every RPC call has such an end", async () => {
+    const handler = api({ requesterPays: true });
+    for (let n = 0; n < 3; n += 1) await handler(post({ ...(await postedJob(n)), computeBudget: budget(1) }));
+    expect(net.unbounded).toBe(0);
+    net.silent.add("getLatestBlockhash");
+    vi.setSystemTime(Date.now() + 6_000);
+    const started = performance.now();
+    const answers = await Promise.all([10, 11, 12].map(async (n) => handler(post(await postedJob(n)))));
+    expect(answers.map((answer) => answer.status)).toEqual([502, 502, 502]);
+    expect(performance.now() - started).toBeLessThan(8_000);
+    net.silent.clear();
+    expect((await handler(post(await postedJob(13)))).status).toBe(200);
+  }, 15_000);
+});
+
 describe("a ceiling for everyone only around work the chain does not name", () => {
+  it("is not pushed out of memory by very many addresses", async () => {
+    const config = { ...loadConfig(), rateLimitGlobal: 3, rateLimitPerIp: 100, upstashUrl: null, upstashToken: null };
+    const place = async (n: number) => (await laneLimit(config, "paid", `task-${n}`, `203.0.113.${n}`)).allowed;
+    expect([await place(1), await place(2), await place(3), await place(4)]).toEqual([true, true, true, false]);
+    for (let n = 0; n < 100_001; n += 1) addressLimit(config, `10.${n >> 16}.${(n >> 8) & 255}.${n & 255}`);
+    expect(await place(5)).toBe(false);
+  });
+
   it("holds back unnamed texts when their ceiling is reached, and no posted, hired or listed job", async () => {
     const handler = api();
     const statuses: number[] = [];
@@ -391,7 +559,9 @@ describe("a ceiling for everyone only around work the chain does not name", () =
     const { bytes } = await values.canonicalJobSpecHash(SPEC);
     const specUri = "https://store.test/spec.json";
     const path = "/v1/moderation/listings";
-    const others = [1, 2].map((n) => net.listing(someAddress(n), { specHash: bytes, specUri, authority: CREATOR }));
+    const updatedAt = BigInt(Math.floor(Date.now() / 1000));
+    const others = [1, 2].map((n) =>
+      net.listing(someAddress(n), { specHash: bytes, specUri, authority: CREATOR, updatedAt }));
     const stranger = someAddress(900_002);
     net.calls = {};
     expect((await handler(post({ listing: others[0], payer: stranger }, { path }))).status).toBe(200);

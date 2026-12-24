@@ -6,6 +6,7 @@ import {
 } from "@solana/kit";
 import { getSetComputeUnitLimitInstruction, getSetComputeUnitPriceInstruction } from "@tetsuo-ai/marketplace-sdk";
 import { ModerationRejectError } from "./errors.js";
+import { rpcDeadline } from "./recent.js";
 
 const MAX_UNITS = 1_400_000n;
 const MAX_PRIORITY_FEE = 50_000n;
@@ -47,7 +48,7 @@ export async function measuredUnits(
   }, build(instructions(MAX_UNITS, 0n))));
   const { value } = await rpc.simulateTransaction(getBase64EncodedWireTransaction(probe), {
     encoding: "base64", commitment: "confirmed", replaceRecentBlockhash: true, sigVerify: false,
-  }).send();
+  }).send(rpcDeadline());
   const used = value.unitsConsumed;
   if (value.err !== null || typeof used !== "bigint" || used <= 0n || used > MAX_UNITS)
     throw new ModerationRejectError(503, "The network could not size this approval payment.", { retryable: true });

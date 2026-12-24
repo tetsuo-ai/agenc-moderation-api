@@ -36,7 +36,8 @@ function send(lines: string[], localAddress = "127.0.0.1", body = ""): Promise<s
 
 const POST = ["POST /v1/moderation/tasks HTTP/1.1", "Host: svc.test"];
 
-it("counts each connection's address when no proxy names one", async () => {
+// Only Linux answers on every address of 127.0.0.0/8 without being set up for it.
+it.runIf(process.platform === "linux")("counts each connection's address when no proxy names one", async () => {
   const statuses: string[] = [];
   for (let i = 0; i < 3; i += 1) statuses.push(await send(POST, "127.0.0.2", "{nope"));
   expect(statuses).toEqual(["HTTP/1.1 400 Bad Request", "HTTP/1.1 400 Bad Request", "HTTP/1.1 429 Too Many Requests"]);
