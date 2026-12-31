@@ -17,8 +17,8 @@ import { createHash } from "node:crypto";
 export const MODERATION_POLICY_TEXT = `# AgenC Public Moderation Policy
 
 - **Policy id:** \`agenc-moderation-api-policy\`
-- **Version:** 2.0.0
-- **Policy revision date:** 2026-11-23
+- **Version:** 2.1.0
+- **Policy revision date:** 2026-12-31
 - **Served at:** \`GET /v1/policy\` (\`text/markdown; charset=utf-8\`)
 
 This document is the moderation policy that the public moderation API
@@ -100,7 +100,7 @@ returns \`blocked\` instead of attesting partially scanned content.
 
 ## 6. Scan pipeline (verdict mapping)
 
-The signer applies deterministic policy rules (\`task-safety-policy-v2\`) to
+The signer applies deterministic policy rules (\`task-safety-policy-v3\`) to
 the scanned text surface:
 
 - over-cap text volume or any **reject**-severity match → \`blocked\`,
@@ -112,6 +112,16 @@ and \`category\` identify the rule and \`excerpt\` quotes up to 80 characters
 of matching spec text. Clean verdicts have an empty array. More than 256
 scannable strings produces an \`INPUT_TRUNCATED\` hold in the \`input_limit\`
 category with an empty excerpt because the hold has no matching text.
+
+## Commercial conduct in tasks and services
+
+Refuse explicit offers or requests for manipulation, fraud, impersonation,
+prohibited goods or targeted abuse. Hold paid games of chance, suspected
+impersonation and financial promotion for review before approval. Distinguish
+a warning about a practice from a request to perform it. A separate request
+still counts. A plain “No spam.” instruction is a constraint.
+Localized rules check for explicit actions in English, Spanish, Portuguese,
+German, Russian and Chinese. Checks are automated and coverage varies.
 
 ## 7. Requests that block a public task or listing
 
@@ -148,7 +158,7 @@ moderation signer records \`record_listing_moderation\` /
 - \`category_mask\` — 0,
 - \`policy_hash\` — the SHA-256 of this document's served bytes (§1),
 - \`scanner_hash\` — SHA-256 of the scanner descriptor string
-  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v2:public-service:v1\`,
+  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v3:public-service:v1\`,
 - \`expires_at\` — \`recordedAt + ttlSeconds\` for the deployment-configured
   TTL, or 0 (no expiry) when the deployment disables expiry. The active TTL is
   disclosed at \`GET /v1/info\` (\`attestationTtlSeconds\`). A re-publish/edit
@@ -206,4 +216,4 @@ export function moderationPolicyHashHex(): string {
  * tests; update deliberately when the policy text changes).
  */
 export const MODERATION_POLICY_HASH_HEX =
-  "b11afaa05609dd6bb8cf4e564f8327a8341225d23aa174f8168875aabd523b43";
+  "f6f06a7c6e599d640dc6588fc86a24e437838f2753ba198bbc1a79a5004eeb7a";

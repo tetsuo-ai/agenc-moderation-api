@@ -1,6 +1,7 @@
+import { screenService, reviewText } from "./serviceRules.js";
 import { scanListing } from "./listingScanner.js";
 /**
- * Deterministic marketplace moderation (task-safety-policy-v2).
+ * Deterministic marketplace moderation (task-safety-policy-v3).
  * Scan requests for abusive actions. Workers run ordinary development tasks
  * in sealed VMs without network access or secrets.
  */
@@ -231,7 +232,7 @@ const POLICY_RULES: PolicyRule[] = [
  * first-party signer (`agenc-ag-moderation:...:listing-task:v1`) so a verifier
  * can tell which scanner produced an attestation from `scanner_hash` alone.
  */
-const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v2";
+const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v3";
 export const SCANNER_DESCRIPTOR = `agenc-moderation-api:scanner:policy-rules:${TASK_SAFETY_POLICY_VERSION}:public-service:v1`;
 
 /** sha256 of the stable scanner descriptor — the on-chain `scanner_hash` (32 bytes). */
@@ -392,7 +393,7 @@ function firstMatch(rule: PolicyRule, inputs: SpecTextInput[]): string | undefin
  */
 export function scanPayload(payload: Record<string, unknown>, listing = false): ScanResult {
   if (listing) return scanListing(payload);
-  const { inputs, truncated } = collectSpecTextInputReport(payload);
+  const { inputs: original, truncated } = collectSpecTextInputReport(payload);
   if (truncated) {
     return {
       verdict: "blocked",
@@ -403,6 +404,7 @@ export function scanPayload(payload: Record<string, unknown>, listing = false): 
       reasons: [{ ruleId: "INPUT_TRUNCATED", category: "input_limit", excerpt: "" }],
     };
   }
+  const inputs = original.map(entry => ({ ...entry, value: reviewText(entry.value) }));
   let hasReject = false;
   let hasWarning = false;
   let categoryMask = 0n;
@@ -415,6 +417,11 @@ export function scanPayload(payload: Record<string, unknown>, listing = false): 
     if (rule.severity === "reject") hasReject = true;
     else if (rule.severity === "warning") hasWarning = true;
   }
+  const commercial = screenService(original.map(({ value }) => value));
+  categoryMask |= commercial.mask;
+  hasReject ||= commercial.action === "block";
+  hasWarning ||= commercial.action === "review";
+  for (const ruleId of commercial.reasons) reasons.push({ ruleId, category: "marketplace", excerpt: "" });
   const verdict: Verdict = hasReject ? "blocked" : hasWarning ? "suspicious" : "clean";
   const status =
     verdict === "blocked"

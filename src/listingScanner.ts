@@ -1,5 +1,5 @@
 // Generated from both issuers. Keep the conservative union for listings only.
-import { screenService } from "./serviceRules.js";
+import { screenService, reviewText } from "./serviceRules.js";
 export const MODERATION_STATUS = {
   CLEAN: 0,
   SUSPICIOUS: 1,
@@ -477,7 +477,7 @@ function firstMatch(rule: PolicyRule, inputs: SpecTextInput[]): string | undefin
  * pass.
  */
 export function scanListing(payload: Record<string, unknown>): ScanResult {
-  const { inputs, truncated } = collectSpecTextInputReport(payload);
+  const { inputs: original, truncated } = collectSpecTextInputReport(payload);
   if (truncated) {
     return {
       verdict: "blocked",
@@ -488,10 +488,11 @@ export function scanListing(payload: Record<string, unknown>): ScanResult {
       reasons: [{ ruleId: "INPUT_TRUNCATED", category: "input_limit", excerpt: "" }],
     };
   }
-  if (!inputs.length) {
+  if (!original.length) {
     return { verdict: "suspicious", status: MODERATION_STATUS.SUSPICIOUS, riskScore: 60,
       categoryMask: 1n << 29n, truncated: false, reasons: [{ ruleId: "EMPTY_TEXT", category: "service", excerpt: "" }] };
   }
+  const inputs = original.map(entry => ({ ...entry, value: reviewText(entry.value) }));
   let hasReject = false;
   let hasWarning = false;
   let categoryMask = 0n;
@@ -504,7 +505,7 @@ export function scanListing(payload: Record<string, unknown>): ScanResult {
     if (rule.severity === "reject") hasReject = true;
     else if (rule.severity === "warning") hasWarning = true;
   }
-  const decision = screenService(inputs.map(({ value }) => value));
+  const decision = screenService(original.map(({ value }) => value));
   categoryMask |= decision.mask;
   hasReject ||= decision.action === "block";
   hasWarning ||= decision.action === "review";

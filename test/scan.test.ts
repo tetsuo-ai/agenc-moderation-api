@@ -226,8 +226,8 @@ describe("scanPayload", () => {
 describe("scanner identity", () => {
   it("has a stable, distinct descriptor and 64-hex hash", () => {
     expect(SCANNER_DESCRIPTOR).toBe(
-      "agenc-moderation-api:scanner:policy-rules:task-safety-policy-v2:public-service:v1",
+      "agenc-moderation-api:scanner:policy-rules:task-safety-policy-v3:public-service:v1",
     );
-    expect(scannerHashHex()).toBe("5ffff695973be1d408c2265418b617271e0c0a2f50b0607cab27ee94e300edd2");
+    expect(scannerHashHex()).toBe("728c5672a22fd20f52252edb8539960c73d5106b32a288a7170551cb05a663c3");
   });
 });
