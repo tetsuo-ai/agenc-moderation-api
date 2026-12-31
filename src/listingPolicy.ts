@@ -1,6 +1,6 @@
 // Generated service policy. Change the shared source and refresh all copies together.
-export const SERVICE_POLICY_HASH = "d28e98062bad1400c93a659bf9d9591a5762dd50eaeb103852e22f93d31963b4";
-export const SERVICE_SCANNER_HASH = "7d4278cbdb598a59221c41d1b995c5f09fe1ea11ac2632f87f2b0dd9366df33f";
+export const SERVICE_POLICY_HASH = "8125d033c020bbcf53078c96c4f96a83c56bce3e9e8212cef660e3e9d9dda441";
+export const SERVICE_SCANNER_HASH = "56949a803642cc6d5c9f4d99fdd789e06f49b1e9ba2f33e08479517ff2dcc6f0";
 type Digest = ArrayLike<number> | string | undefined;
 function digest(value: Digest): string {
   if (typeof value === "string") return /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : "";

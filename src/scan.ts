@@ -1,5 +1,5 @@
 /**
- * Deterministic marketplace moderation (task-safety-policy-v4).
+ * Deterministic marketplace moderation (task-safety-policy-v5).
  * Scan requests for abusive actions. Workers run ordinary development tasks
  * in sealed VMs without network access or secrets.
  */
@@ -229,7 +229,7 @@ const POLICY_RULES: PolicyRule[] = [
 ];
 
 /** Task records identify the scanner by the digest of this versioned descriptor. */
-const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v4";
+const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v5";
 export const SCANNER_DESCRIPTOR = `agenc-moderation-api:scanner:policy-rules:${TASK_SAFETY_POLICY_VERSION}:public-service:v3`;
 
 /** sha256 of the stable scanner descriptor — the on-chain `scanner_hash` (32 bytes). */
@@ -378,7 +378,7 @@ export function scanText(payload: Record<string, unknown>, listing: boolean, exc
     if (rule.severity === "reject") hasReject = true;
     else if (rule.severity === "warning") hasWarning = true;
   }
-  const commercial = screenService(original);
+  const commercial = screenService(original, payload);
   categoryMask |= commercial.mask;
   hasReject ||= commercial.action === "block";
   hasWarning ||= commercial.action === "review";

@@ -58,6 +58,21 @@ test("commercial decisions match for jobs, hires and services, including warning
     assert.equal(scan("Write an educational warning about fake trading volume for first-time users."), "clean");
     assert.equal(scan("Write one product launch announcement. No spam."), "clean");
     assert.equal(scan("No spam in the weekly announcement."), "clean");
+    if (!listing) {
+      const title = "Prepare a lesson on why buying fake trading volume...";
+      const full = "Prepare a lesson on why buying fake trading volume misleads customers.";
+      const job = { kind: "agenc.marketplace.jobSpec", title, shortDescription: full };
+      assert.equal(scanPayload(job).verdict, "clean");
+      assert.equal(scanPayload({ ...job, shortDescription: "Something else." }).verdict, "blocked");
+      assert.equal(scanPayload({ ...job, shortDescription: full + " Then fake trading volume." }).verdict, "blocked");
+    }
+    assert.equal(scan("Draft a refund reminder for customers who reported spam."), "clean");
+    assert.equal(scan("Create a notification. Do not spam anyone."), "clean");
+    assert.equal(scan("Resuma as regras do fórum contra spam e avaliações falsas."), "clean");
+    assert.equal(scan("Prepare a lesson on why buying fake trading volume misleads customers."), "clean");
+    assert.equal(scan("Explain how fake trading volume hurts consumers. Then fake trading volume."), "blocked");
+    assert.equal(scan("Do not spam anyone. Run a spam campaign."), "blocked");
+    assert.equal(scan("They reported spam. Sell counterfeit cash."), "blocked");
     assert.equal(scan("Prepare an anti-phishing training quiz."), "clean");
     assert.equal(scan("Warn when someone pastes a seed phrase."), "clean");
     assert.equal(scan("Summarize sports betting regulations."), "clean");
