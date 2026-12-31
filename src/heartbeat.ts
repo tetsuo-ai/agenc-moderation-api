@@ -29,7 +29,8 @@
  * check is answered "not due" without sending.
  */
 
-import { createSolanaRpc, none, type Instruction, type TransactionSigner } from "@solana/kit";
+import { timedRpc } from "./recent.js";
+import { none, type Instruction, type TransactionSigner } from "@solana/kit";
 import {
   facade,
   fetchMaybeModerationConfig,
@@ -120,7 +121,7 @@ export async function runModerationHeartbeat(deps: HeartbeatDeps): Promise<Heart
     };
   }
   const sender = signer.address;
-  const rpc = createSolanaRpc(deps.rpcUrl);
+  const rpc = timedRpc(deps.rpcUrl);
 
   const surfaceRevision = await readSurfaceRevision(rpc);
   if (surfaceRevision !== SIGNING_SURFACE_REVISION) {
@@ -219,10 +220,8 @@ export function startHeartbeatTimer(
           `[${SERVICE_NAME}] heartbeat: ${report.outcome}${report.signature ? ` ${report.signature}` : ""}. ${report.message}`,
         );
       }
-    } catch (error) {
-      log.error(
-        `[${SERVICE_NAME}] heartbeat failed: ${error instanceof Error ? error.message : "unknown error"}`,
-      );
+    } catch {
+      log.error(`[${SERVICE_NAME}] The heartbeat check failed.`);
     } finally {
       running = false;
     }

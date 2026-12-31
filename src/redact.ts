@@ -1,17 +1,18 @@
-/**
- * Keeps credentials out of anything this service prints or sends back.
- *
- * The RPC URL may carry a provider key in its query string (for example
- * `?api-key=...`), and some transport errors echo the URL they failed on.
- * Every error message that reaches a caller, and every startup log line that
- * names a URL, goes through these helpers first.
- */
+/** Diagnostics are secondary to static public errors. Do not log request or transport details. */
+const SETTING = /\b[A-Z][A-Z0-9]*_[A-Z0-9_]+["']?\s*[:=]/i;
+const BEARER = /\bBearer\s+[^\s<>]+/i;
+
+export function publicCluster(label: string): string {
+  return ["mainnet", "mainnet-beta", "localnet", "testnet", "devnet"].includes(label) ? label : "custom";
+}
 
 const KEYED_QUERY = /([?&](?:api[-_]?key|apikey|key|token|access[-_]?token|auth|secret)=)[^&\s"'<>]+/gi;
 const URL_USERINFO = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@"'<>]+@/gi;
 
 /** The text with key-like query values and URL user:password parts replaced by `<redacted>`. */
 export function redactSecrets(text: string): string {
+  // Discard the whole diagnostic, including multiline assignments and arrays.
+  if (SETTING.test(text) || BEARER.test(text)) return "<redacted>";
   return text.replace(KEYED_QUERY, "$1<redacted>").replace(URL_USERINFO, "$1<redacted>@");
 }
 

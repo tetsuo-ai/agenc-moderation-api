@@ -5,31 +5,30 @@
  * exact same handler.
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { Readable, Transform } from "node:stream";
 import { MAX_BODY_BYTES } from "./limits.js";
 
-/**
- * A pass-through that destroys the stream once more than `maxBytes` have
- * flowed — the self-host server has no reverse proxy in front of it, so this is
- * the hard cap that stops an unbounded socket body from being buffered into
- * memory (the request read then rejects and the handler returns an error,
- * instead of OOMing the single Node process).
- */
-function byteCap(maxBytes: number): Transform {
-  let total = 0;
-  return new Transform({
-    transform(chunk: Buffer, _enc, cb) {
-      total += chunk.length;
-      if (total > maxBytes) {
-        cb(new Error("request body exceeds the size limit"));
-        return;
-      }
-      cb(null, chunk);
+/** Start reading only after the router has admitted the request. */
+function cappedBody(req: IncomingMessage, maxBytes: number): ReadableStream<Uint8Array> {
+  const chunks = req.iterator({ destroyOnReturn: false });
+  let bytes = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { value, done } = await chunks.next();
+      if (done) return controller.close();
+      const chunk = Buffer.from(value);
+      bytes += chunk.length;
+      if (bytes > maxBytes) throw new RangeError("Request body too large.");
+      controller.enqueue(chunk);
     },
-  });
+    cancel() {
+      void chunks.return?.().catch(() => {});
+    },
+  }, { highWaterMark: 0 });
 }
 
-export function nodeRequestToWeb(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Request {
+export function nodeRequestToWeb(
+  req: IncomingMessage, maxBytes = MAX_BODY_BYTES, behindPlatform = false,
+): Request {
   const host = req.headers.host ?? "localhost";
   const proto =
     (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0]?.trim() ?? "http";
@@ -40,14 +39,15 @@ export function nodeRequestToWeb(req: IncomingMessage, maxBytes = MAX_BODY_BYTES
     else if (Array.isArray(value)) headers.set(key, value.join(", "));
   }
   // Without a proxy in front, the connection itself says who is asking.
-  if (!["x-vercel-forwarded-for", "x-real-ip", "x-forwarded-for"].some((name) => headers.has(name))) {
-    if (req.socket?.remoteAddress) headers.set("x-real-ip", req.socket.remoteAddress);
+  if (!behindPlatform) {
+    headers.delete("x-vercel-forwarded-for");
+    headers.delete("x-forwarded-for");
+    headers.set("x-real-ip", req.socket?.remoteAddress ?? "unknown");
   }
   const method = req.method ?? "GET";
   const init: RequestInit & { duplex?: "half" } = { method, headers };
   if (method !== "GET" && method !== "HEAD") {
-    const capped = req.pipe(byteCap(maxBytes));
-    init.body = Readable.toWeb(capped) as unknown as BodyInit;
+    init.body = cappedBody(req, maxBytes);
     init.duplex = "half";
   }
   return new Request(url, init);

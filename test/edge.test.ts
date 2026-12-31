@@ -39,17 +39,49 @@ describe("vercel.json", () => {
 });
 
 describe("answers the edge may keep", () => {
-  it.each([
-    ["/v1/policy", 86_400],
-    ["/openapi.json", 86_400],
-    ["/v1/info", 60],
-    ["/", 60],
-  ])("%s for %d seconds, and never with a query string", async (path, seconds) => {
-    expect((await get(path)).headers.get("cache-control")).toMatch(new RegExp(`^public, .*s-maxage=${seconds}(,|$)`));
-    expect((await get(`${path}?x=1`)).headers.get("cache-control")).toBe("no-store");
+  it.each(["/v1/policy", "/openapi.json", "/v1/info", "/", "/v1/health"])(
+    "keeps %s for a minute including query strings", async path => {
+      const header = (await get(path)).headers.get("cache-control");
+      expect(header).toMatch(/^public, .*s-maxage=60(,|$)/);
+      expect((await get(`${path}?x=1`)).headers.get("cache-control")).toBe(header);
+      if (path === "/v1/info") expect(header).toContain("stale-while-revalidate=600");
+    },
+  );
+
+  it("keeps the two policy documents distinct", async () => {
+    const task = await get("/v1/policy?x=1");
+    const listing = await get("/v1/policy?scope=listing&x=1");
+    expect(listing.headers.get("cache-control")).toContain("s-maxage=60");
+    expect(await listing.text()).not.toBe(await task.text());
   });
 
-  it.each(["/v1/health", "/v1/cron/heartbeat", "/nope"])("not %s", async (path) => {
+  it.each(["/v1/cron/heartbeat", "/nope"])("not %s", async (path) => {
     expect((await get(path)).headers.get("cache-control")).toBe("no-store");
   });
+});
+
+it("explains how to check a pending payment on every approval route", async () => {
+  const { paths } = await (await get("/openapi.json")).json();
+  for (const route of ["/v1/moderation/tasks", "/v1/moderation/listings", "/api/task-moderation/attest"]) {
+    const { responses } = paths[route].post;
+    expect(responses[503].description).toMatch(/CONFIRMATION_PENDING.*record first.*do not pay again/i);
+    expect(responses[422].description).toContain("HTTPS");
+    expect(responses[402]).toBeDefined();
+    expect(responses[413]).toBeDefined();
+  }
+});
+
+it("lets exactly the documented paths, the document and the root through the edge", async () => {
+  const { paths } = await (await get("/openapi.json")).json();
+  const { endpoints } = await (await get("/v1/info")).json() as { endpoints: string[] };
+  const expected = [...Object.keys(paths), "/openapi.json"].sort();
+  expect(endpoints.map(endpoint => endpoint.split(" ")[1]).sort()).toEqual(expected);
+  expect(expected).toContain("/v1/moderation/check");
+  // Only literal alternatives and trailing slashes are allowed in the second rewrite.
+  const literals = expected.map(path => path.slice(1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  expect(config.rewrites.map(r => r.source)).toEqual(["/", "/((?:" + literals.join("|") + ")/*)"]);
+  for (const route of expected) {
+    expect(starts(route + "/")).toBe(true);
+    expect(starts(route + "/extra")).toBe(false);
+  }
 });

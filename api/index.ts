@@ -15,10 +15,11 @@ export default async function vercelHandler(
   res: ServerResponse,
 ): Promise<void> {
   try {
-    const response = await handler(nodeRequestToWeb(req));
+    const response = await handler(nodeRequestToWeb(req, undefined, true));
     await writeWebResponse(res, response);
   } catch {
     res.statusCode = 500;
+    res.setHeader("cache-control", "no-store");
     res.setHeader("content-type", "application/json; charset=utf-8");
     res.end('{"ok":false,"error":"internal error"}');
   }

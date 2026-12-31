@@ -1,91 +1,47 @@
-/**
- * AgenC public moderation policy (LISTING + TASK), v2.
- *
- * Bundled as a constant (NOT readFile — serverless functions cannot reliably
- * read files at runtime). The sha-256 of these exact UTF-8 bytes IS the
- * on-chain `policy_hash` every attestation this service records commits to,
- * and the exact bytes `GET /v1/policy` serves. The route and the signer MUST
- * use this one constant so they never disagree.
- *
- * The v2 rules match requests for abuse in public task and listing prose.
- * A worker's sealed VM handles execution isolation.
- *
- * Pinned hash (tested): MODERATION_POLICY_HASH_HEX below.
- */
+/** Task policy served at GET /v1/policy. The listing supplement is pinned separately. */
 import { createHash } from "node:crypto";
 
 export const MODERATION_POLICY_TEXT = `# AgenC Public Moderation Policy
 
 - **Policy id:** \`agenc-moderation-api-policy\`
-- **Version:** 2.1.1
+- **Version:** 2.3.0
 - **Policy revision date:** 2026-12-31
 - **Served at:** \`GET /v1/policy\` (\`text/markdown; charset=utf-8\`)
 
-This document is the moderation policy that the public moderation API
-(\`POST /v1/moderation/listings\`, \`POST /v1/moderation/tasks\`, and the
-task-attest compatibility endpoint \`POST /api/task-moderation/attest\`)
-enforces, and the document that every on-chain moderation attestation recorded
-by this service commits to via \`policy_hash\`.
+The task endpoints use this policy. The listing policy and its own digest
+are available at \`GET /v1/policy?scope=listing\`.
 
 ## 1. Canonical bytes and \`policyHash\`
 
-The \`policyHash\` returned by the moderation API — and the \`policy_hash\`
-field written into on-chain \`ListingModeration\` / \`TaskModeration\` records —
-is the **SHA-256 digest of the exact bytes of this document as served by
-\`GET /v1/policy\`**. Equivalently: the raw UTF-8 bytes of this bundled policy
-string, byte for byte, with
-
-- no canonicalization,
-- no whitespace, line-ending, or Unicode normalization,
-- no trailing-newline adjustment, and
-- no template substitution.
-
-Any edit to this file — including this sentence — produces a new
-\`policyHash\`. Attestations recorded under an earlier version keep committing
-to the historical bytes they were recorded against; verifiers should compare
-an attestation's \`policy_hash\` against the policy document version that was
-current at \`recordedAt\`, not necessarily the latest one.
+The task record commits to the SHA-256 digest of these exact UTF-8 bytes.
+Compare older task records with the policy in force at issuance.
 
 ## 2. Scope
 
-The API scans **job-spec payloads** (the \`payload\` object of an AgenC
-marketplace job-spec envelope) submitted inline (\`spec\` / \`jobSpec\`) or by
-reference (\`specUri\`, \`https://\` fetched behind an SSRF guard), or resolved
-from the on-chain \`spec_uri\` / \`job_spec_uri\` of the named listing/task. It
-returns a verdict and, for a **clean** verdict with a listing/task PDA and a
-configured moderation signer, records the corresponding on-chain attestation.
-The scan covers spec **text**; it does not execute code, fetch attachments, or
-evaluate delivered artifacts (worker deliverables are moderated separately at
-delivery/accept time).
+The API scans the task spec supplied inline, by a public HTTPS address or
+through a published copy. It does not execute code or fetch attachments.
+Deliverables and room messages are outside this approval.
 
 ## 3. Content identity (\`specHash\`)
 
-\`specHash\` is the \`json-stable-v1\` canonical-JSON SHA-256 of the payload —
-object keys recursively sorted, \`undefined\` properties dropped, arrays in
-original order, no whitespace, UTF-8 encoded (the marketplace SDK's
-\`values.canonicalJobSpecHash\`, interoperable with the open
-\`@tetsuo-ai/marketplace-moderation\` c14n and the on-chain \`job_spec_hash\`).
-The service refuses to attest any payload whose canonical hash does not equal
-the hash the on-chain gate will be seeded with; a mismatch is rejected without
-a verdict.
+The service hashes the payload as UTF-8 JSON with recursively sorted keys,
+unchanged array order and no whitespace (\`json-stable-v1\`). It checks
+integrity envelopes against that hash. An exact version 1 wrapper with only
+\`version\` and \`payload\` also selects the payload. Other plain
+objects are read in full. Original JSON text without integrity metadata
+can also match the SHA-256 of its exact UTF-8 bytes, including whitespace.
+A mismatch gets no verdict.
+
+Use unique keys, well-formed Unicode and canonical JavaScript numbers.
+Requests may have at most 64 nested containers and 20,000 JSON values.
+Unsafe integers and the key \`__proto__\` are refused.
 
 ## 4. Scanned text surface
 
-For kit-shaped payloads (\`kind: "agenc.marketplace.jobSpec"\` or a
-\`title\`/\`shortDescription\` string), the scanner sees **every string value in
-the payload recursively**, with one explicit exception: known structured
-execution-plan config fields under \`execution\`.
-
-The whole-payload attestation hash commits to the entire payload, so the scan
-is deny-list shaped rather than allow-list shaped — any unexpected or newly
-added field is scanned by default. Known \`execution\` config fields are
-**not** treated as prose because they legitimately name secret/env patterns in
-deny lists (\`blockedEnvPrefixes\`, \`forbiddenToolGroups\`, …) and scanning
-them as text would flag exactly the specs that configure the strictest
-sandboxes. Unexpected \`execution\` fields are scanned by default. Payloads
-that are not kit-shaped are scanned over **all** string values recursively.
-Input volume is capped; if the cap is exceeded, the deterministic signer
-returns \`blocked\` instead of attesting partially scanned content.
+Check nonblank string values and distinct nonblank keys in the whole
+payload, including execution settings and extensions. Check changed
+Unicode NFKC forms too. Hash the original forms. More than 256 values
+of this kind or 256 distinct nonblank keys causes an input hold.
 
 ## 5. Verdicts and risk scores
 
@@ -108,10 +64,10 @@ the scanned text surface:
 - no matched violation → \`clean\`.
 
 Each verdict includes a \`reasons\` array. For each matched rule, \`ruleId\`
-and \`category\` identify the rule and \`excerpt\` quotes up to 80 characters
-of matching spec text. Clean verdicts have an empty array. More than 256
-scannable strings produces an \`INPUT_TRUNCATED\` hold in the \`input_limit\`
-category with an empty excerpt because the hold has no matching text.
+and \`category\` identify the rule. Approval excerpts are always empty.
+A check can return a masked passage of up to 120 characters.
+Clean verdicts have an empty array. An input hold reports
+\`INPUT_TRUNCATED\` in the \`input_limit\` category.
 
 ## Commercial conduct in tasks and services
 
@@ -150,9 +106,8 @@ The scanner recognizes four kinds of requests.
 
 ## 8. On-chain attestation semantics
 
-A \`clean\` verdict **plus** a listing/task PDA **plus** a configured
-moderation signer records \`record_listing_moderation\` /
-\`record_task_moderation\` with:
+A \`clean\` verdict **plus** a task PDA **plus** a configured
+moderation signer prepares or records \`record_task_moderation\` with:
 
 - \`job_spec_hash\` — the \`specHash\` bytes (§3),
 - \`status\` — \`CLEAN\` (0),
@@ -160,15 +115,16 @@ moderation signer records \`record_listing_moderation\` /
 - \`category_mask\` — 0,
 - \`policy_hash\` — the SHA-256 of this document's served bytes (§1),
 - \`scanner_hash\` — SHA-256 of the scanner descriptor string
-  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v4:public-service:v1\`,
-- \`expires_at\` — \`recordedAt + ttlSeconds\` for the deployment-configured
+  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v4:public-service:v3\`,
+- \`expires_at\` equals \`signingTime + ttlSeconds\` for the deployment-configured
   TTL, or 0 (no expiry) when the deployment disables expiry. The active TTL is
   disclosed at \`GET /v1/info\` (\`attestationTtlSeconds\`). A re-publish/edit
   changes the spec hash, which seeds a fresh moderation record — an old record
   can never bless changed content regardless of expiry.
 
-If no moderation signer is configured the API still returns the verdict with
-\`attestation: null\`. Verdicts other than \`clean\` never record anything.
+A verdict-only task scan without a signer returns \`attestation: null\`.
+Requests that require a signer wait for it to be available. Verdicts other
+than \`clean\` never record anything.
 
 The signer may be the global \`moderation_authority\` or any registered,
 non-revoked roster \`ModerationAttestor\` (the deployed program accepts both at
@@ -181,7 +137,7 @@ A \`suspicious\` or \`blocked\` verdict only withholds this service's
 attestation; it does not delete content or block self-managed attestations by
 other authorities. To appeal:
 
-1. Read each reason and its excerpt alongside the original spec. Section 7
+1. Read each reason alongside the original spec. Section 7
    describes the request each rule detects.
 2. Open an issue at \`github.com/tetsuo-ai/agenc-moderation-api\` including
    the \`specHash\`, the verdict, and the \`policyHash\` you were served.
@@ -218,4 +174,4 @@ export function moderationPolicyHashHex(): string {
  * tests; update deliberately when the policy text changes).
  */
 export const MODERATION_POLICY_HASH_HEX =
-  "36bf1b80ad70a7a5b98ec3792b6019827a2c78d7fced717cddf62c5daaff208a";
+  "670ea521300be8bc8231334a45ba493a8995e3b0cbeb9c9109572b54d4debe05";

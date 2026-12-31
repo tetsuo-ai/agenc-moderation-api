@@ -1,42 +1,9 @@
-/**
- * Retrievability gate: EVERY ATTESTATION IMPLIES RETRIEVABLE CONTENT.
- *
- * Incident this closes: a creator sent this service full job-spec bytes,
- * received a valid CLEAN on-chain TaskModeration attestation (the hash binding
- * is fail-closed at scan time), then never hosted the bytes anywhere. The task
- * pinned a bare `agenc://job-spec/sha256/<hash>` pointer; workers claimed it
- * and could never retrieve the spec — the service is stateless and had
- * discarded the only copy it ever saw.
- *
- * Before recording an on-chain attestation the service now establishes that a
- * retrievable copy of the exact content exists, by the FIRST of:
- *
- *  1. ALREADY RETRIEVABLE — GET `<registry>/api/job-specs/<hash>` returns 200
- *     with hash-matching content (`JOB_SPEC_REGISTRY_URL`, default the
- *     official marketplace registry), or a store that keeps texts under their
- *     own hash does (`JOB_SPEC_STORES`, default the one agenc.ag publishes to).
- *     This is the agenc.ag / AgenC wallet / kit `tasks create-reviewed-public`
- *     shape, which always publishes first.
- *  2. RETRIEVABLE AT THE CALLER'S URI — an https `specUri` (or the on-chain
- *     spec/job-spec URI) serves bytes that hash-match. UNTRUSTED INPUT: fetched
- *     only through the SSRF-guarded pinned-address fetcher.
- *  3. PIN IT OURSELVES — when the caller handed us the full payload, publish
- *     it to the registry via PUT `<registry>/api/job-specs/<hash>` using the
- *     same envelope + write authorization the kit uses (operator
- *     `JOB_SPEC_REGISTRY_TOKEN`, or a wallet-scoped upload ticket minted at
- *     POST `<registry>/api/job-spec-upload-tickets` with an off-chain
- *     signature from the moderation signer key).
- *
- * If none succeed we REFUSE to attest ({@link SpecNotRetrievableError},
- * HTTP 409, `code: SPEC_NOT_RETRIEVABLE`, retryable) — only publish-nothing
- * callers (the incident shape) are blocked.
- */
-
-import { createHash } from "node:crypto";
+/** Verify a published copy or publish the checked payload and read it back before approval. */
 import { createSignableMessage, type TransactionSigner } from "@solana/kit";
+import { canonicalDigest, decodeUtf8, matchesSpec, readJsonObject } from "./spec-document.js";
 import { values } from "@tetsuo-ai/marketplace-sdk";
-import { fetchJobSpecBody } from "./ssrf-fetch.js";
-import { SpecNotRetrievableError } from "./errors.js";
+import { fetchJobSpecBody, parseSpecUri } from "./ssrf-fetch.js";
+import { ModerationRejectError, SpecNotRetrievableError } from "./errors.js";
 import { SERVICE_VERSION } from "./version.js";
 import type { Recent } from "./recent.js";
 
@@ -55,10 +22,9 @@ export const DEFAULT_JOB_SPEC_STORES: readonly string[] = [
 
 const REGISTRY_PATH = "/api/job-specs";
 const UPLOAD_TICKET_PATH = "/api/job-spec-upload-tickets";
-const REGISTRY_TIMEOUT_MS = 10_000;
+const REGISTRY_TIMEOUT_MS = 3_000;
 const MAX_REGISTRY_RESPONSE_BYTES = 1024 * 1024;
 const HASH_RE = /^[0-9a-f]{64}$/;
-const SAFE_HEADER_NAME_RE = /^[a-z0-9-]{1,128}$/i;
 
 /** How retrievability was established for an attested spec. */
 export interface SpecRetrievability {
@@ -69,13 +35,38 @@ export interface SpecRetrievability {
   specRegistryUri: string;
 }
 
-/** The address that serves a text under its own hash, or why none does. */
-export type PublishedCopy = { address: string } | { failures: string[] };
+/** The address that serves a text under its own hash, or null when none does. */
+export type PublishedCopy = { address: string } | null;
 
-/** Test seams — production callers omit this and get real network. */
+/** Pause only the configured origin that is unavailable. A missing object is ordinary. */
+export class PublishedHosts {
+  readonly #paused = new Map<string, number>();
+
+  paused(url: string): boolean {
+    return (this.#paused.get(new URL(url).origin) ?? 0) > Date.now();
+  }
+
+  readonly fetch: typeof fetch = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (this.paused(url)) throw new Error("The spec host is unavailable.");
+    try {
+      const response = await fetch(input, init);
+      if (response.status < 500 && response.status !== 429) return response;
+      void response.body?.cancel().catch(() => {});
+      throw new Error(`The spec host answered ${response.status}.`);
+    } catch (error) {
+      this.#paused.set(new URL(url).origin, Date.now() + 5_000);
+      if (this.#paused.size > 8) this.#paused.delete(this.#paused.keys().next().value!);
+      throw error;
+    }
+  };
+}
+
 export interface RetrievabilityDeps {
   /** Used for the operator-configured registry base (trusted). */
   fetchImpl?: typeof fetch;
+  hosts?: PublishedHosts;
+  pins?: Recent<boolean>;
   /** Used for caller/on-chain URIs (untrusted → SSRF-guarded by default). */
   fetchSpecBody?: (uri: string) => Promise<{ text: string; sha256: string }>;
   /** Where a text was found under its own hash a moment ago, by that hash. */
@@ -84,14 +75,6 @@ export interface RetrievabilityDeps {
   elsewhere?: Recent<true>;
   /** Called before a caller's URI is fetched or anything is written to the registry. */
   beforeWork?: () => Promise<void>;
-}
-
-/** Unwrap a job-spec envelope to its payload; a bare payload passes through. */
-export function unwrapPayload(document: Record<string, unknown>): Record<string, unknown> {
-  const inner = document.payload;
-  return inner && typeof inner === "object" && !Array.isArray(inner)
-    ? (inner as Record<string, unknown>)
-    : document;
 }
 
 /**
@@ -133,7 +116,7 @@ export function publishedAddresses(
   hashHex: string,
 ): string[] {
   const hash = hashHex.toLowerCase();
-  return [jobSpecRegistryObjectUrl(registryUrl, hash), ...stores.map((store) => store.replace("{hash}", hash))];
+  return [jobSpecRegistryObjectUrl(registryUrl, hash), ...stores.slice(0, 3).map((store) => store.replace("{hash}", hash))];
 }
 
 /** Upload-ticket minting URL for a registry base (kit URL semantics). */
@@ -177,6 +160,7 @@ function hostedEntitlementHeaders(): Record<string, string> {
 async function readRegistryBody(response: Response): Promise<string> {
   const declared = Number(response.headers.get("content-length") ?? 0);
   if (declared > MAX_REGISTRY_RESPONSE_BYTES) {
+    void response.body?.cancel().catch(() => {});
     throw new Error("Registry response exceeds the size cap");
   }
   if (!response.body) return "";
@@ -188,259 +172,117 @@ async function readRegistryBody(response: Response): Promise<string> {
     if (done) break;
     bytes += value.byteLength;
     if (bytes > MAX_REGISTRY_RESPONSE_BYTES) {
-      await reader.cancel().catch(() => {});
+      void reader.cancel().catch(() => {});
       throw new Error("Registry response exceeds the size cap");
     }
     chunks.push(value);
   }
-  return Buffer.concat(chunks).toString("utf8");
+  return decodeUtf8(Buffer.concat(chunks));
 }
 
-/**
- * Does served content bind to the target hash? Accepts the SAME two bindings
- * the attest core accepts: sha256(raw served bytes) == target (legacy
- * content-addressed), or canonical json-stable-v1 payload hash == target
- * (the registry envelope / kit binding).
- */
-async function contentMatchesHash(text: string, target: string): Promise<boolean> {
-  if (createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex") === target) {
-    return true;
-  }
-  let document: unknown;
-  try {
-    document = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  if (!document || typeof document !== "object" || Array.isArray(document)) return false;
-  const payload = unwrapPayload(document as Record<string, unknown>);
-  try {
-    return (await values.canonicalJobSpecHash(payload)).hex.toLowerCase() === target;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * The text at one of the {@link publishedAddresses}. The place is the
- * operator's choice, so this needs neither the guard for strangers' hosts nor
- * one of its few slots. @throws when there is none or it cannot be read.
- */
-export async function readPublished(address: string): Promise<string> {
-  const response = await fetch(address, {
+/** Trusted storage uses a bounded GET and never follows a redirect. */
+export async function readPublished(address: string, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const response = await fetchImpl(address, {
     redirect: "manual",
     headers: { accept: "application/json" },
     signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
   });
-  if (response.status !== 200) throw new Error(`the server answered ${response.status}`);
+  if (response.status !== 200) {
+    void response.body?.cancel().catch(() => {});
+    throw new Error("The published spec is unavailable.");
+  }
   return readRegistryBody(response);
 }
 
-/** Structural check: can this signer sign off-chain (upload-ticket) messages? */
-interface MessageSigning {
-  address: string;
-  signMessages(
-    messages: readonly ReturnType<typeof createSignableMessage>[],
-  ): Promise<readonly Readonly<Record<string, Uint8Array>>[]>;
-}
-
-function messageSigning(signer: TransactionSigner | null): MessageSigning | null {
-  if (
-    signer &&
-    typeof (signer as unknown as { signMessages?: unknown }).signMessages === "function"
-  ) {
-    return signer as unknown as MessageSigning;
+/** Check the bytes at the public read address, including after a write. */
+async function hasCopy(address: string, target: string, fetchImpl: typeof fetch, expected = target): Promise<boolean> {
+  try {
+    return await matchesSpec(await readPublished(address, fetchImpl), target, expected);
+  } catch {
+    return false;
   }
-  return null;
 }
 
-/**
- * Mint a hash-scoped wallet upload ticket the way the kit does: sign the
- * canonical off-chain message with the moderation signer key and exchange it
- * at the registry's ticket endpoint. Off-chain signature only — no SOL moves,
- * no transaction is signed.
- */
-async function mintUploadTicket(params: {
-  registryUrl: string;
-  targetHashHex: string;
-  signer: MessageSigning;
-  fetchImpl: typeof fetch;
-}): Promise<{ header: string; ticket: string } | { failed: string }> {
+/** The v1 ticket format has no caller-supplied fields apart from the canonical digest. */
+async function uploadTicket(
+  moderator: TransactionSigner | null | undefined, target: string, registryUrl: string, fetchImpl: typeof fetch,
+): Promise<string | null> {
+  if (!moderator || !("signMessages" in moderator) || typeof moderator.signMessages !== "function" ||
+      !HASH_RE.test(target)) return null;
+  const authority = moderator.address;
   const issuedAt = new Date().toISOString();
   const message = [
     "AgenC job-spec upload ticket v1",
-    `authority=${params.signer.address}`,
+    `authority=${authority}`,
     "agentPda=",
-    `jobSpecHash=${params.targetHashHex}`,
+    `jobSpecHash=${target}`,
     `issuedAt=${issuedAt}`,
   ].join("\n");
-  let signatureHex: string;
-  try {
-    const [signatures] = await params.signer.signMessages([
-      createSignableMessage(Buffer.from(message, "utf8")),
-    ]);
-    const signature = signatures?.[params.signer.address];
-    if (!(signature instanceof Uint8Array)) throw new Error("no signature");
-    signatureHex = Buffer.from(signature).toString("hex");
-  } catch {
-    return { failed: "the moderation signer could not sign the upload-ticket message" };
-  }
-
-  let response: Response;
-  try {
-    response = await params.fetchImpl(jobSpecUploadTicketUrl(params.registryUrl), {
-      method: "POST",
-      redirect: "manual",
-      headers: {
-        "content-type": "application/json; charset=utf-8",
-        ...hostedEntitlementHeaders(),
-      },
-      body: JSON.stringify({
-        authority: params.signer.address,
-        jobSpecHash: params.targetHashHex,
-        issuedAt,
-        signature: signatureHex,
-        message,
-      }),
-      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
-    });
-  } catch {
-    return { failed: "the registry upload-ticket endpoint was unreachable" };
-  }
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(await readRegistryBody(response));
-    body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    body = {};
-  }
-  if (!response.ok) {
-    return { failed: `the registry refused an upload ticket (HTTP ${response.status})` };
-  }
-  const ticket = typeof body.ticket === "string" ? body.ticket : "";
-  const echoedHash = typeof body.jobSpecHash === "string" ? body.jobSpecHash.toLowerCase() : "";
-  const header =
-    typeof body.header === "string" && SAFE_HEADER_NAME_RE.test(body.header)
-      ? body.header
-      : "x-agenc-job-spec-upload-ticket";
-  if (!ticket || echoedHash !== params.targetHashHex) {
-    return { failed: "the registry upload-ticket response was malformed or hash-mismatched" };
-  }
-  return { header, ticket };
+  const [signed] = await moderator.signMessages([createSignableMessage(message)]);
+  const signature = signed[authority];
+  if (!(signature instanceof Uint8Array) || signature.length !== 64) return null;
+  const response = await fetchImpl(jobSpecUploadTicketUrl(registryUrl), {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/json; charset=utf-8", ...hostedEntitlementHeaders() },
+    body: JSON.stringify({
+      authority, jobSpecHash: target, issuedAt, message, signature: Buffer.from(signature).toString("hex"),
+    }),
+    signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
+  });
+  const reply = readJsonObject(await readRegistryBody(response));
+  if (!response.ok || typeof reply.jobSpecHash !== "string" || reply.jobSpecHash.toLowerCase() !== target ||
+      (reply.authority !== undefined && reply.authority !== authority) ||
+      typeof reply.ticket !== "string" || !reply.ticket) return null;
+  return reply.ticket;
 }
 
-/**
- * Path 3: publish the payload to the registry ourselves. Only possible when
- * the declared hash IS the canonical json-stable-v1 payload hash (the registry
- * is canonical-content-addressed), and the payload passes the registry's
- * public job-spec envelope schema server-side.
- */
-async function tryPinToRegistry(params: {
-  registryUrl: string;
-  registryToken: string | null;
-  targetHashHex: string;
-  payload: Record<string, unknown> | null;
-  moderator: TransactionSigner | null;
-  fetchImpl: typeof fetch;
-}): Promise<SpecRetrievability | { failed: string }> {
-  if (params.payload === null) return { failed: "pin skipped: the request did not carry the payload" };
-  let canonicalHex: string;
+async function pin(
+  params: EnsureSpecRetrievableParams, objectUrl: string, target: string, fetchImpl: typeof fetch,
+): Promise<boolean> {
+  if (!params.payload || new URL(objectUrl).protocol !== "https:") return false;
   try {
-    canonicalHex = (await values.canonicalJobSpecHash(params.payload)).hex.toLowerCase();
-  } catch {
-    return { failed: "pin skipped: the payload is not JSON-canonicalizable (json-stable-v1)" };
-  }
-  if (canonicalHex !== params.targetHashHex) {
-    return {
-      failed:
-        "pin skipped: the declared hash is a raw-bytes hash, not the canonical payload hash — " +
-        "the registry hosts canonical content only, so host the exact bytes at an https URL instead",
+    const payload = JSON.parse(values.canonicalJobSpecJson(params.payload));
+    if (canonicalDigest(payload) !== target) return false;
+    const envelope = {
+      schemaVersion: 1,
+      kind: "agenc.marketplace.jobSpecEnvelope",
+      integrity: {
+        algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: target, uri: objectUrl,
+      },
+      payload,
     };
-  }
-
-  const objectUrl = jobSpecRegistryObjectUrl(params.registryUrl, params.targetHashHex);
-  // The exact envelope shape the registry's publicJobSpecEnvelopeSchema
-  // requires and the kit publishes: payload + integrity.payloadHash +
-  // integrity.uri (the https registry URL ending in /<hash>).
-  const envelope = {
-    schemaVersion: 1,
-    kind: "agenc.marketplace.jobSpecEnvelope",
-    integrity: {
-      algorithm: "sha256",
-      canonicalization: "json-stable-v1",
-      payloadHash: params.targetHashHex,
-      uri: objectUrl,
-    },
-    payload: params.payload,
-  };
-
-  const headers: Record<string, string> = {
-    "content-type": "application/json; charset=utf-8",
-    ...hostedEntitlementHeaders(),
-  };
-  if (params.registryToken) {
-    headers.authorization = `Bearer ${params.registryToken}`;
-  } else {
-    const signer = messageSigning(params.moderator);
-    if (!signer) {
-      return {
-        failed:
-          "pin skipped: no registry write credential (set JOB_SPEC_REGISTRY_TOKEN) and the " +
-          "moderation signer cannot mint a wallet upload ticket",
-      };
+    const headers: Record<string, string> = {
+      "content-type": "application/json; charset=utf-8",
+      ...hostedEntitlementHeaders(),
+    };
+    if (params.registryToken) {
+      headers.authorization = `Bearer ${params.registryToken}`;
+    } else {
+      const ticket = await uploadTicket(params.moderator, target, params.registryUrl, fetchImpl);
+      if (!ticket) return false;
+      headers["x-agenc-job-spec-upload-ticket"] = ticket;
     }
-    const ticket = await mintUploadTicket({
-      registryUrl: params.registryUrl,
-      targetHashHex: params.targetHashHex,
-      signer,
-      fetchImpl: params.fetchImpl,
-    });
-    if ("failed" in ticket) return ticket;
-    headers[ticket.header] = ticket.ticket;
-  }
-
-  let response: Response;
-  try {
-    response = await params.fetchImpl(objectUrl, {
+    const response = await fetchImpl(objectUrl, {
       method: "PUT",
       redirect: "manual",
       headers,
       body: JSON.stringify(envelope),
       signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
     });
+    const body = readJsonObject(await readRegistryBody(response));
+    const hash = body.jobSpecHash ?? body.hash;
+    if (!response.ok || typeof hash !== "string" || hash.toLowerCase() !== target) return false;
+    return await hasCopy(objectUrl, target, fetchImpl);
   } catch {
-    return { failed: "the registry PUT was unreachable" };
+    return false;
   }
-  let body: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(await readRegistryBody(response));
-    body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : {};
-  } catch {
-    body = {};
-  }
-  if (!response.ok) {
-    return { failed: `the registry refused the pin (HTTP ${response.status})` };
-  }
-  const echoedHash =
-    typeof body.jobSpecHash === "string"
-      ? body.jobSpecHash.toLowerCase()
-      : typeof body.hash === "string"
-        ? body.hash.toLowerCase()
-        : "";
-  if (echoedHash !== params.targetHashHex) {
-    return { failed: "the registry pin response echoed a mismatched hash" };
-  }
-  return { retrievable: true, pinned: true, specRegistryUri: objectUrl };
 }
 
 export interface EnsureSpecRetrievableParams {
   /** Registry base URL (operator-configured, trusted). */
   registryUrl: string;
-  /** Operator registry write token, when provisioned (else wallet tickets). */
+  /** Operator registry write token, when provisioned. */
   registryToken: string | null;
   /** Stores with `{hash}` in their address (operator-configured, trusted). */
   stores?: readonly string[];
@@ -456,46 +298,18 @@ export interface EnsureSpecRetrievableParams {
    * by construction, no extra network is spent.
    */
   resolvedFromUri?: string | undefined;
-  /** The loaded moderation signer (for wallet-scoped upload tickets). */
-  moderator: TransactionSigner | null;
-  /** What to call the spec in errors ("task spec" / "listing spec"). */
+  /** The service signer can request a ticket when there is no registry token. */
+  moderator?: TransactionSigner | null;
+  /** The type of document, used for public guidance. */
   what: string;
 }
 
-/** Null when a published address serves content that hashes to `target`, else why not. */
-async function missingAt(
-  address: string,
-  target: string,
-  fetchImpl: typeof fetch,
-): Promise<string | null> {
-  const { host } = new URL(address);
-  try {
-    const response = await fetchImpl(address, {
-      method: "GET",
-      redirect: "manual",
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(REGISTRY_TIMEOUT_MS),
-    });
-    if (response.status !== 200) return `${host} answered ${response.status}`;
-    return (await contentMatchesHash(await readRegistryBody(response), target))
-      ? null
-      : `the object at ${host} does not hash-match the spec`;
-  } catch {
-    return `${host} could not be read`;
-  }
-}
-
-/**
- * Establish that the exact content behind `targetHashHex` is retrievable,
- * pinning it to the registry when the caller gave us the bytes and nothing
- * hosts them yet. @throws SpecNotRetrievableError (fail-closed) otherwise.
- */
 export async function ensureSpecRetrievable(
   params: EnsureSpecRetrievableParams,
   deps: RetrievabilityDeps = {},
 ): Promise<SpecRetrievability> {
   const target = params.targetHashHex.toLowerCase();
-  const fetchImpl = deps.fetchImpl ?? fetch;
+  const fetchImpl = deps.fetchImpl ?? deps.hosts?.fetch ?? fetch;
   const fetchSpec = deps.fetchSpecBody ?? fetchJobSpecBody;
 
   // Proven by construction: the payload was just fetched from this URI and
@@ -504,68 +318,70 @@ export async function ensureSpecRetrievable(
     return { retrievable: true, pinned: false, specRegistryUri: params.resolvedFromUri };
   }
 
-  const failures: string[] = [];
-
-  const candidates = [...new Set((params.candidateUris ?? []).map((uri) => uri?.trim() ?? ""))].filter(
-    (uri) => /^https:\/\//i.test(uri),
-  );
+  // Legacy files also bind their original bytes. A file with the same digest
+  // must still select the same payload when read as an envelope.
+  const expected = params.payload ? canonicalDigest(params.payload) : target;
+  const key = expected === target ? target : `${target} ${expected}`;
+  const candidates = [...new Set((params.candidateUris ?? []).map(uri => uri?.trim() ?? "").filter(Boolean))];
 
   // 1. Already published under its own hash: where the caller says first, then
   //    at the registry and in the other stores.
   const published = publishedAddresses(params.registryUrl, params.stores ?? [], target);
   const objectUrl = published[0]!;
   const find = async (): Promise<PublishedCopy> => {
-    const missing: string[] = [];
     for (const address of new Set([...candidates.filter((uri) => published.includes(uri)), ...published])) {
-      const why = await missingAt(address, target, fetchImpl);
-      if (why === null) return { address };
-      missing.push(why);
+      if (await hasCopy(address, target, fetchImpl, expected)) return { address };
     }
-    return { failures: missing };
+    return null;
   };
-  const copy = await (deps.published ? deps.published.get(target, find) : find());
-  if ("address" in copy) return { retrievable: true, pinned: false, specRegistryUri: copy.address };
-  failures.push(...copy.failures);
+  const copy = await (deps.published ? deps.published.get(key, find) : find());
+  if (copy) return { retrievable: true, pinned: false, specRegistryUri: copy.address };
 
   // 2. Retrievable at the caller's (or on-chain) https URI — untrusted input,
   //    fetched through the SSRF guard.
-  const others = candidates.filter((uri) => !published.includes(uri));
-  const known = others.find((uri) => deps.elsewhere?.has(`${target} ${uri}`));
+  const others = candidates.filter(uri => {
+    if (published.includes(uri)) return false;
+    try {
+      parseSpecUri(uri);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  // A legacy byte digest cannot be published from a canonical payload.
+  if (expected !== target && candidates.length && !others.length && !candidates.some(uri => published.includes(uri))) {
+    throw new ModerationRejectError(422, "Use a public HTTPS URL for the original file.");
+  }
+  const known = others.find((uri) => deps.elsewhere?.has(`${key} ${uri}`));
   if (known !== undefined) return { retrievable: true, pinned: false, specRegistryUri: known };
   await deps.beforeWork?.();
   for (const uri of others) {
     try {
       const body = await fetchSpec(uri);
-      if (body.sha256.toLowerCase() === target || (await contentMatchesHash(body.text, target))) {
-        void deps.elsewhere?.renew(`${target} ${uri}`, async () => true);
+      if (await matchesSpec(body.text, target, expected)) {
+        void deps.elsewhere?.renew(`${key} ${uri}`, async () => true);
         return { retrievable: true, pinned: false, specRegistryUri: uri };
       }
-      failures.push(`${uri} serves content that does not hash-match`);
-    } catch (error) {
-      failures.push(`${uri} was not fetchable (${error instanceof Error ? error.message : "error"})`);
+    } catch {
+      // Only report the outcome of the whole check.
     }
   }
 
-  // 3. Pin it ourselves — the caller handed us the payload; host it for them.
-  const pin = await tryPinToRegistry({
-    registryUrl: params.registryUrl,
-    registryToken: params.registryToken,
-    targetHashHex: target,
-    payload: params.payload,
-    moderator: params.moderator,
-    fetchImpl,
-  });
-  if (!("failed" in pin)) {
-    void deps.published?.renew(target, async () => ({ address: objectUrl }));
-    return pin;
+  if (others.length) {
+    // A different request may have finished its upload during the external read.
+    const ready = await deps.published?.peek(key);
+    if (ready) return { retrievable: true, pinned: false, specRegistryUri: ready.address };
   }
-  failures.push(pin.failed);
-
+  const publish = async () => {
+    if (deps.hosts?.paused(objectUrl) || !(await pin(params, objectUrl, target, fetchImpl))) return false;
+    await deps.published?.renew(target, async () => ({ address: objectUrl }));
+    return true;
+  };
+  if (params.payload && expected === target && await (deps.pins ? deps.pins.get(target, publish) : publish())) {
+    return { retrievable: true, pinned: true, specRegistryUri: objectUrl };
+  }
+  const kind = params.what === "listing spec" ? "listing spec" : "task spec";
   throw new SpecNotRetrievableError(
-    `SPEC_NOT_RETRIEVABLE: no retrievable copy of the ${params.what} (hash ${target}) exists, ` +
-      "so attesting would bless content workers can never read. Host the exact spec at the " +
-      `public registry (${objectUrl}; kit: \`job-spec publish\`) or at any public https URL ` +
-      "passed as specUri, or include the full spec payload so this service can pin it for you, " +
-      `then retry. Details: ${failures.join("; ")}.`,
+    `SPEC_NOT_RETRIEVABLE. Publish the exact ${kind} and retry. For a raw-bytes hash, host the original file.`,
   );
 }

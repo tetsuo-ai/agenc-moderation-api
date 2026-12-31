@@ -1,11 +1,7 @@
 /**
- * The approval check the revision 9 AgenC wallet (vendored by Desktop) runs
- * on every transaction this service hands out, before it adds the payer's
- * signature. Ported line for line from agenc-protocol
- * `packages/agenc-wallet/src/approval.ts` `checkApprovalTransaction`
- * (branch rev9/clients, f3b5820), so the tests hold the service to exactly
- * what Desktop accepts. Only the error type differs: a refusal throws
- * `WalletRefusal` with the wallet's own reason.
+ * Revision 9 transaction shape checks from agenc-protocol f3b5820.
+ * The current wallet also checks pricing, expiry and signing conditions.
+ * Run its approval tests separately.
  *
  * For a job (revision 9): one `record_task_moderation` instruction, for this
  * task and hash, in which the payer is named once, as the record's rent payer

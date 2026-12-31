@@ -4,9 +4,10 @@ import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "
  * HTTP surface (WinterCG fetch handler — runs unchanged on Vercel functions
  * and the self-host Node adapter).
  *
- * PUBLIC endpoints (CORS-open; POST endpoints are rate-limited and optionally
+ * PUBLIC endpoints (CORS-open; approval endpoints are rate-limited and optionally
  * API-keyed — plain bearer keys, NOT kit-entitlement gating):
  *
+ *   POST /v1/moderation/check      { kind, spec } (local, no API key)
  *   POST /v1/moderation/listings   { listing, spec? | specUri?, payer? }
  *   POST /v1/moderation/tasks      { task, jobSpecHash?, spec? | specUri?, payer? }
  *   POST /api/task-moderation/attest   (compatibility: store-core remote
@@ -34,13 +35,15 @@ import { isAddress } from "@solana/kit";
 import { normalizeTaskModerationInput } from "@tetsuo-ai/marketplace-moderation";
 import { loadConfig, type ServiceConfig } from "./config.js";
 import {
+  addressKey,
   addressLimit,
   clientIp,
   laneLimit,
+  readLimit,
   limiterMode,
   type RateDecision,
 } from "./rate-limit.js";
-import { MAX_BODY_BYTES } from "./limits.js";
+import { CheckCapacity, PostCapacity } from "./limits.js";
 import {
   attestListing,
   attestTask,
@@ -57,8 +60,11 @@ import { openApiDocument } from "./openapi.js";
 import { SERVICE_NAME, SERVICE_VERSION } from "./version.js";
 import { HEARTBEAT_INTERVAL_SECONDS, runModerationHeartbeat } from "./heartbeat.js";
 import { SIGNING_SURFACE_REVISION } from "./revision.js";
-import { redactSecrets } from "./redact.js";
-import { LimitReachedError } from "./errors.js";
+import { redactSecrets, publicCluster } from "./redact.js";
+import { DEFAULT_JOB_SPEC_REGISTRY_URL, DEFAULT_JOB_SPEC_STORES } from "./retrievability.js";
+import { judgeSpec } from "./judgement.js";
+import { readJsonObject, readSpec } from "./spec-document.js";
+import { LimitReachedError, PendingPaymentError } from "./errors.js";
 import { Recent, RecentReads } from "./recent.js";
 
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -68,6 +74,7 @@ const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-methods": "GET, POST, OPTIONS",
   "access-control-allow-headers": "content-type, authorization",
   "access-control-max-age": "86400",
+  "access-control-expose-headers": "retry-after",
 };
 
 function json(body: unknown, status = 200, extra?: Record<string, string>): Response {
@@ -84,43 +91,12 @@ function json(body: unknown, status = 200, extra?: Record<string, string>): Resp
 
 function errorJson(status: number, message: string, extra?: Record<string, unknown>): Response {
   // A transport error can echo the RPC URL, which may carry a provider key.
-  return json({ ok: false, error: redactSecrets(message), reasons: [], ...extra }, status);
-}
-
-async function readBody(request: Request): Promise<string> {
-  // Reject before buffering when the declared size is over the cap. The Node
-  // self-host adapter additionally hard-caps the stream (byteCap), so a lying
-  // or absent Content-Length cannot OOM the process; here we also re-check the
-  // materialized BYTE length (not UTF-16 code units) as the transport-agnostic
-  // backstop.
-  const declared = Number(request.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
-    throw new ModerationRejectError(413, "Request body too large.");
-  }
-  let raw: string;
-  try {
-    raw = await request.text();
-  } catch {
-    // The stream cap (or a client abort) fired mid-read.
-    throw new ModerationRejectError(413, "Request body too large or truncated.");
-  }
-  if (Buffer.byteLength(raw, "utf8") > MAX_BODY_BYTES) {
-    throw new ModerationRejectError(413, "Request body too large.");
-  }
-  return raw;
-}
-
-function parseBody(raw: string): Record<string, unknown> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ModerationRejectError(400, "Invalid JSON body.");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new ModerationRejectError(400, "Body must be a JSON object.");
-  }
-  return parsed as Record<string, unknown>;
+  const transient = status === 503;
+  const seconds = String(extra?.retryAfterSeconds ?? 5);
+  return json({
+    ok: false, error: redactSecrets(message), reasons: [], ...extra,
+    ...(transient ? { retryable: true } : {}),
+  }, status, transient ? { "retry-after": seconds } : {});
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -133,7 +109,7 @@ function optionalObject(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** Map attest-core errors to HTTP responses; unexpected errors → retryable 502. */
+/** Map attest-core errors to HTTP responses; unexpected errors are retryable. */
 function attestErrorResponse(error: unknown): Response {
   if (error instanceof ModerationSignerUnavailableError) {
     return errorJson(503, error.message);
@@ -145,21 +121,28 @@ function attestErrorResponse(error: unknown): Response {
   if (error instanceof LimitReachedError) {
     return tooMany(error.message, error.retryAfterSeconds);
   }
+  if (error instanceof PendingPaymentError) {
+    return errorJson(503, error.message, {
+      code: error.code,
+      retryAfterSeconds: Math.max(1, Math.ceil((error.until - Date.now()) / 1000)),
+    });
+  }
   if (error instanceof ModerationRejectError) {
     // Coded refusals (revision 9 program rules, the revision gate) carry their
     // machine-readable reason, and say when a retry can succeed.
     return errorJson(error.httpStatus, error.message, {
+      ...(error.retryAfterSeconds ? { retryAfterSeconds: error.retryAfterSeconds } : {}),
       ...(error.code !== undefined ? { code: error.code } : {}),
       ...(error.retryable !== undefined ? { retryable: error.retryable } : {}),
     });
   }
-  return errorJson(502, error instanceof Error ? error.message : "Moderation failed.", {
+  return errorJson(503, "Moderation could not finish. Try again shortly.", {
     retryable: true,
   });
 }
 
 function tooMany(message: string, retryAfterSeconds: number): Response {
-  return json({ ok: false, error: message, reasons: [], retryAfterSeconds }, 429, {
+  return json({ ok: false, error: message, reasons: [], retryable: true, retryAfterSeconds }, 429, {
     "retry-after": String(retryAfterSeconds),
   });
 }
@@ -187,11 +170,39 @@ function gatePost(config: ServiceConfig, request: Request): Response | null {
 
 /* ------------------------------- handlers -------------------------------- */
 
+async function checkSpec(raw: string): Promise<Response> {
+  const body = readJsonObject(raw, 400);
+  if (Object.keys(body).some(key => key !== "kind" && key !== "spec")) {
+    throw new ModerationRejectError(400, "Send only kind and spec.");
+  }
+  const { kind } = body;
+  if (kind !== "job" && kind !== "service") throw new ModerationRejectError(400, "Use job or service for kind.");
+  if (!Object.hasOwn(body, "spec")) throw new ModerationRejectError(400, "Provide a spec.");
+  const spec = optionalObject(body.spec);
+  if (!spec) throw new ModerationRejectError(400, "Send the spec as an object.");
+  const doc = await readSpec(spec, { payloadOnly: true });
+  const { specHash, verdict, reasons, policyHash, scannerHash } = await judgeSpec(kind, doc, true);
+  return json({ ok: true, kind, specHash, verdict, reasons, policyHash, scannerHash });
+}
+
+async function handleCheck(request: Request, checks: CheckCapacity): Promise<Response> {
+  try {
+    return await checks.run(addressKey(clientIp(request)), request, checkSpec);
+  } catch (error) {
+    const refusal = error instanceof ModerationRejectError ? error : null;
+    const status = refusal?.httpStatus ?? 503;
+    const headers = status === 429 || status === 503
+      ? { "retry-after": String(refusal?.retryAfterSeconds ?? 1) } : undefined;
+    const message = status === 429 ? "The local check limit is full." : refusal?.message ?? "The check could not finish.";
+    return json({ ok: false, message }, status, headers);
+  }
+}
+
 function attestDeps(config: ServiceConfig, recent: RecentReads, ip: string): AttestDeps {
   return {
     recent,
-    admit: async (lane, subject) => {
-      const { deniedBy, retryAfterSeconds } = await laneLimit(config, lane, subject, ip);
+    admit: async (lane, subject, verified) => {
+      const { deniedBy, retryAfterSeconds } = await laneLimit(config, lane, subject, ip, verified);
       if (deniedBy) throw new LimitReachedError(LIMIT_WORDS[deniedBy], retryAfterSeconds);
     },
     rpcUrl: config.rpcUrl,
@@ -276,7 +287,10 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
     throw new ModerationRejectError(400, "Invalid jobSpecHash.");
   }
 
-  const text = optionalString(body.text) ?? optionalString(body.jobSpecCanonicalJson);
+  const text = body.text ?? body.jobSpecCanonicalJson;
+  if (text !== undefined && typeof text !== "string") {
+    throw new ModerationRejectError(422, "Use a JSON string for the spec text.");
+  }
   const jobSpecObject = optionalObject(body.jobSpec) ?? optionalObject(body.spec);
   let payloadHashFromText: string | null = null;
 
@@ -288,17 +302,7 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
   // object. `jobSpec` is honored ONLY when no `text` was provided.
   let spec: Record<string, unknown> | undefined;
   let rawText: string | undefined;
-  if (text) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new ModerationRejectError(422, "Spec text is not valid JSON.");
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new ModerationRejectError(422, "Spec text must be a JSON object.");
-    }
-    spec = parsed as Record<string, unknown>;
+  if (text !== undefined) {
     rawText = text;
     // Kit-backend parity detail for the response's moderation object: the
     // c14n moderation-input hash (`agenc-task-moderation-c14n-v1`). Best
@@ -311,7 +315,7 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
   } else {
     spec = jobSpecObject;
   }
-  if (!spec) {
+  if (!spec && rawText === undefined) {
     throw new ModerationRejectError(400, "Provide the spec inline (jobSpec) or as text.");
   }
 
@@ -339,7 +343,7 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
       specHash: result.specHash,
       policyHash: result.policyHash,
       scannerHash: scannerHashHex(),
-      expiresAt: result.attestation?.expiresAt ?? null,
+      expiresAt: result.payment?.expiresAt ?? result.attestation?.expiresAt ?? null,
       ...(payloadHashFromText ? { payloadHash: payloadHashFromText } : {}),
     },
     txSignature: result.attestation?.signature ?? null,
@@ -354,23 +358,19 @@ const handleCompatAttest: PostHandler = async (deps, body) => {
   };
 };
 
-/**
- * Each endpoint with the question whether a request says which text it is
- * about. Without that it asks about whatever the chain says now, which can
- * change, so its answer is not kept for the next one.
- */
-const POST_HANDLERS: Record<string, { handle: PostHandler; namesText: (body: Body) => boolean }> = {
+// A listing always needs its current name, tags, hash and state.
+const POST_HANDLERS: Record<string, { handle: PostHandler; canReuse: (body: Body) => boolean }> = {
   "/v1/moderation/listings": {
     handle: handleListings,
-    namesText: (body) => optionalObject(body.spec) !== undefined,
+    canReuse: () => false,
   },
   "/v1/moderation/tasks": {
     handle: handleTasks,
-    namesText: (body) =>
+    canReuse: (body) =>
       optionalObject(body.spec) !== undefined || optionalString(body.jobSpecHash) !== undefined,
   },
   // Refuses a request without the hash of its text.
-  "/api/task-moderation/attest": { handle: handleCompatAttest, namesText: () => true },
+  "/api/task-moderation/attest": { handle: handleCompatAttest, canReuse: () => true },
 };
 
 /** Constant-time comparison of two strings (false when the lengths differ). */
@@ -409,27 +409,20 @@ async function handleHeartbeatCron(config: ServiceConfig, request: Request): Pro
   try {
     const report = await runModerationHeartbeat({ rpcUrl: config.rpcUrl, enabled: true });
     return json({ ok: true, ...report });
-  } catch (error) {
+  } catch {
     return errorJson(
       502,
-      `The heartbeat check failed: ${error instanceof Error ? error.message : "unknown error"}`,
+      "The heartbeat check failed.",
       { retryable: true },
     );
   }
 }
 
-/**
- * How long the edge may answer for this service. Only for the plain address:
- * a query string would make every spelling an answer of its own to keep.
- */
-const FIXED = "public, max-age=300, s-maxage=86400";
-const IDENTITY = "public, max-age=0, s-maxage=60, stale-while-revalidate=600";
+// The edge must distinguish policy scopes. Other query parameters do not change these responses.
+const PUBLIC = { "cache-control": "public, max-age=0, s-maxage=60" };
+const IDENTITY = { "cache-control": "public, max-age=0, s-maxage=60, stale-while-revalidate=600" };
 
-function kept(url: URL, cacheControl: string): Record<string, string> {
-  return { "cache-control": url.search ? "no-store" : cacheControl };
-}
-
-async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
+async function handleInfo(config: ServiceConfig): Promise<Response> {
   let signerAddress: string | null = null;
   let signerConfigured = false;
   try {
@@ -443,7 +436,7 @@ async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
     ok: true,
     service: SERVICE_NAME,
     version: SERVICE_VERSION,
-    cluster: config.cluster,
+    cluster: publicCluster(config.cluster),
     signerConfigured,
     moderator: signerAddress,
     policyHash: moderationPolicyHashHex(),
@@ -465,9 +458,9 @@ async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
     },
     // The retrievability gate: every attestation implies retrievable content.
     jobSpecRegistry: {
-      url: config.jobSpecRegistryUrl,
+      url: config.jobSpecRegistryUrl === DEFAULT_JOB_SPEC_REGISTRY_URL ? DEFAULT_JOB_SPEC_REGISTRY_URL : null,
       pinCredential: config.jobSpecRegistryToken ? "registry-token" : "wallet-upload-ticket",
-      stores: config.jobSpecStores,
+      stores: config.jobSpecStores.filter(store => DEFAULT_JOB_SPEC_STORES.includes(store)),
     },
     apiKeyRequired: config.apiKeys.length > 0,
     rateLimit: {
@@ -476,17 +469,17 @@ async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
       global: config.rateLimitGlobal,
       windowMs: config.rateLimitWindowMs,
     },
+    check: { apiKeyRequired: false, perMinutePerAddress: 60, concurrentPerAddress: 20 },
     endpoints: [
-      "POST /v1/moderation/listings",
-      "POST /v1/moderation/tasks",
-      "POST /api/task-moderation/attest",
+      "POST /v1/moderation/check",
+      ...Object.keys(POST_HANDLERS).map(path => "POST " + path),
       "GET /v1/policy",
       "GET /v1/info",
       "GET /v1/health",
       "GET /openapi.json",
       "GET /v1/cron/heartbeat",
     ],
-  }, 200, kept(url, IDENTITY));
+  }, 200, IDENTITY);
 }
 
 /* --------------------------------- router -------------------------------- */
@@ -496,57 +489,85 @@ export type FetchHandler = (request: Request) => Promise<Response>;
 /** Build the service's fetch handler. `configOverride` is a test seam. */
 export function createModerationApi(configOverride?: Partial<ServiceConfig>): FetchHandler {
   // One set of recent reads per RPC endpoint: an operator changes it with a restart, a test at will.
-  let recent: { rpcUrl: string; reads: RecentReads } | null = null;
+  let recent: { rpcUrl: string; fallback?: string; reads: RecentReads } | null = null;
+  const capacity = new PostCapacity();
+  const checks = new CheckCapacity();
   // A request that was answered a moment ago gets the same answer. Short,
   // because a prepared approval has to land within about a minute.
-  const answers = new Recent<Answer>(500, 15_000, 0, 120_000);
+  const answers = new Recent<Answer>(500, 15_000, error => {
+    if (error instanceof PendingPaymentError) return Math.max(0, error.until - Date.now());
+    // A rate decision can belong to just one caller. Do not give it to the next.
+    if (error instanceof ModerationRejectError && error.httpStatus !== 503) return 0;
+    return 2_000;
+  }, 120_000);
+  // One entry per active POST at most. Keep unfinished work separate from the answer cache.
+  const active = new Map<string, Promise<Answer>>();
 
   return async function handle(request: Request): Promise<Response> {
-    const config: ServiceConfig = { ...loadConfig(), ...configOverride };
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
 
     if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS_HEADERS });
+      return new Response(null, { status: 204, headers: { ...CORS_HEADERS, "cache-control": "no-store" } });
+    }
+
+    if (path === "/v1/moderation/check") {
+      return request.method === "POST" ? handleCheck(request, checks)
+        : json({ ok: false, message: "Use POST for this check." }, 405);
     }
 
     try {
+      const config: ServiceConfig = { ...loadConfig(), ...configOverride };
       if (request.method === "GET") {
-        if (path === "/v1/health") return json({ ok: true });
-        if (path === "/v1/info") return handleInfo(config, url);
+        if (path === "/v1/health") return json({ ok: true }, 200, PUBLIC);
+        if (path === "/v1/info") return handleInfo(config);
         if (path === "/v1/policy") {
           return new Response(url.searchParams.get("scope") === "listing" ? SERVICE_POLICY_TEXT : new Uint8Array(moderationPolicyBytes()), {
             status: 200,
             headers: {
               "content-type": "text/markdown; charset=utf-8",
-              ...kept(url, FIXED),
+              ...PUBLIC,
               ...CORS_HEADERS,
             },
           });
         }
-        if (path === "/openapi.json") return json(openApiDocument(), 200, kept(url, FIXED));
+        if (path === "/openapi.json") return json(openApiDocument(), 200, PUBLIC);
         if (path === "/v1/cron/heartbeat") return await handleHeartbeatCron(config, request);
-        if (path === "/") return handleInfo(config, url);
-        return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
+        if (path === "/") return handleInfo(config);
+        return errorJson(404, "Unknown path. See GET /v1/info for the endpoint list.");
       }
 
       if (request.method === "POST") {
         const endpoint = Object.hasOwn(POST_HANDLERS, path) ? POST_HANDLERS[path] : undefined;
         if (!endpoint) {
-          return errorJson(404, `Unknown path ${path}. See GET /v1/info for the endpoint list.`);
+          return errorJson(404, "Unknown path. See GET /v1/info for the endpoint list.");
         }
         const gate = gatePost(config, request);
         if (gate) return gate;
-        const raw = await readBody(request);
-        if (recent?.rpcUrl !== config.rpcUrl) {
-          recent = { rpcUrl: config.rpcUrl, reads: new RecentReads(config.rpcUrl) };
-        }
-        const deps = attestDeps(config, recent.reads, clientIp(request));
-        const body = parseBody(raw);
-        const answer = async () => endpoint.handle(deps, body);
-        if (!endpoint.namesText(body)) return json(await answer());
-        const key = createHash("sha256").update(`${path}\n${raw}`).digest("hex");
-        return json(await answers.get(key, answer));
+        return await capacity.run(request, async (raw) => {
+          const body = readJsonObject(raw, 400);
+          if (recent?.rpcUrl !== config.rpcUrl || recent.fallback !== config.rpcFallbackUrl) {
+            recent = {
+              rpcUrl: config.rpcUrl,
+              fallback: config.rpcFallbackUrl,
+              reads: new RecentReads(config.rpcUrl, pool => readLimit(config, pool), config.rpcFallbackUrl),
+            };
+          }
+          // Top-level field order does not affect a wallet request. Leave the spec and raw text intact.
+          const fields = Object.keys(body).sort().map(key => [key, body[key]]);
+          const key = createHash("sha256").update(path).update(JSON.stringify(fields)).digest("hex");
+          const pending = active.get(key);
+          if (pending) return json(await pending);
+          const deps = attestDeps(config, recent.reads, clientIp(request));
+          const answer = () => endpoint.handle(deps, body);
+          const work = endpoint.canReuse(body) ? answers.get(key, answer) : answer();
+          active.set(key, work);
+          try {
+            return json(await work);
+          } finally {
+            active.delete(key);
+          }
+        });
       }
 
       return errorJson(405, "Method not allowed.");

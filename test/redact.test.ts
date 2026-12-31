@@ -34,3 +34,24 @@ describe("urlOrigin", () => {
     expect(urlOrigin(`not a url ${KEY}`)).toBe("<invalid url>");
   });
 });
+
+describe("configuration privacy", () => {
+  const settings = [
+    "RPC_URL", "CLUSTER_LABEL", "JOB_SPEC_REGISTRY_URL", "JOB_SPEC_REGISTRY_TOKEN",
+    "JOB_SPEC_STORES", "ATTESTATION_TTL_SECONDS", "ATTEST_API_KEYS", "RATE_LIMIT_PER_IP",
+    "RATE_LIMIT_GLOBAL", "RATE_LIMIT_WINDOW_MS", "REQUESTER_PAYS", "KV_REST_API_URL",
+    "KV_REST_API_TOKEN", "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN",
+    "HEARTBEAT_ENABLED", "CRON_SECRET", "MODERATION_SIGNER_SECRET", "MODERATION_AUTHORITY_SECRET",
+  ];
+  it.each(settings)("omits the value of %s in diagnostic text", (name) => {
+    for (const input of [`${name}=${KEY},second`, JSON.stringify({ [name]: [KEY] })]) {
+      const result = redactSecrets(input);
+      expect(result).not.toContain(KEY);
+      expect(result).not.toContain("second");
+    }
+  });
+
+  it("omits a bearer credential", () => {
+    expect(redactSecrets(`Authorization: Bearer ${KEY}`)).not.toContain(KEY);
+  });
+});

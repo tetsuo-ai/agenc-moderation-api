@@ -13,7 +13,7 @@ beforeEach(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.stubEnv("RATE_LIMIT_PER_IP", "2");
   vi.stubEnv("MODERATION_SIGNER_SECRET", "");
-  server = await startServer(0);
+  server = await startServer(0, "127.0.0.1");
 });
 
 afterEach(async () => {

@@ -21,13 +21,15 @@ export class ModerationSignerUnavailableError extends Error {
 export class ModerationRejectError extends Error {
   public readonly code?: string;
   public readonly retryable?: boolean;
+  public readonly retryAfterSeconds?: number;
   constructor(
     public readonly httpStatus: number,
     message: string,
-    options: { code?: string; retryable?: boolean } = {},
+    options: { code?: string; retryable?: boolean; retryAfterSeconds?: number } = {},
   ) {
     super(message);
     this.name = "ModerationRejectError";
+    this.retryAfterSeconds = options.retryAfterSeconds;
     if (options.code !== undefined) this.code = options.code;
     if (options.retryable !== undefined) this.retryable = options.retryable;
   }
@@ -43,7 +45,7 @@ export class SpecNotRetrievableError extends ModerationRejectError {
   public readonly code = "SPEC_NOT_RETRIEVABLE";
   public readonly retryable = true;
   constructor(message: string) {
-    super(409, message);
+    super(503, message);
     this.name = "SpecNotRetrievableError";
   }
 }
@@ -56,5 +58,15 @@ export class LimitReachedError extends ModerationRejectError {
   ) {
     super(429, message, { retryable: true });
     this.name = "LimitReachedError";
+  }
+}
+
+/** The node may have accepted the transaction. Give it time to land. */
+export class PendingPaymentError extends ModerationRejectError {
+  readonly until = Date.now() + 90_000;
+  constructor(signature: string) {
+    super(503, `Confirmation is pending for ${signature}. Check the approval record first and verify this signature. Do not pay again.`, {
+      code: "CONFIRMATION_PENDING", retryable: true,
+    });
   }
 }
