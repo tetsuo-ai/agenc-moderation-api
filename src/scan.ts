@@ -1,7 +1,7 @@
 import { screenService, reviewText } from "./serviceRules.js";
 import { scanListing } from "./listingScanner.js";
 /**
- * Deterministic marketplace moderation (task-safety-policy-v3).
+ * Deterministic marketplace moderation (task-safety-policy-v4).
  * Scan requests for abusive actions. Workers run ordinary development tasks
  * in sealed VMs without network access or secrets.
  */
@@ -232,7 +232,7 @@ const POLICY_RULES: PolicyRule[] = [
  * first-party signer (`agenc-ag-moderation:...:listing-task:v1`) so a verifier
  * can tell which scanner produced an attestation from `scanner_hash` alone.
  */
-const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v3";
+const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v4";
 export const SCANNER_DESCRIPTOR = `agenc-moderation-api:scanner:policy-rules:${TASK_SAFETY_POLICY_VERSION}:public-service:v1`;
 
 /** sha256 of the stable scanner descriptor — the on-chain `scanner_hash` (32 bytes). */

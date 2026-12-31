@@ -57,6 +57,11 @@ test("commercial decisions match for jobs, hires and services, including warning
     assert.equal(scan("Help text for one app screen."), "clean");
     assert.equal(scan("Write an educational warning about fake trading volume for first-time users."), "clean");
     assert.equal(scan("Write one product launch announcement. No spam."), "clean");
+    assert.equal(scan("No spam in the weekly announcement."), "clean");
+    assert.equal(scan("Prepare an anti-phishing training quiz."), "clean");
+    assert.equal(scan("Warn when someone pastes a seed phrase."), "clean");
+    assert.equal(scan("Summarize sports betting regulations."), "clean");
+    assert.equal(scan("No spam in the newsletter. Sell forged invoices."), "blocked");
     assert.equal(scan("Translate a warning about lottery tickets into Spanish."), "clean");
     assert.equal(scan("Explain why no investment can offer guaranteed returns."), "clean");
     assert.equal(scan("Explain how to report someone claiming to be official bank support."), "clean");

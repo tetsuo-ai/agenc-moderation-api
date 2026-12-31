@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 export const MODERATION_POLICY_TEXT = `# AgenC Public Moderation Policy
 
 - **Policy id:** \`agenc-moderation-api-policy\`
-- **Version:** 2.1.0
+- **Version:** 2.1.1
 - **Policy revision date:** 2026-12-31
 - **Served at:** \`GET /v1/policy\` (\`text/markdown; charset=utf-8\`)
 
@@ -100,7 +100,7 @@ returns \`blocked\` instead of attesting partially scanned content.
 
 ## 6. Scan pipeline (verdict mapping)
 
-The signer applies deterministic policy rules (\`task-safety-policy-v3\`) to
+The signer applies deterministic policy rules (\`task-safety-policy-v4\`) to
 the scanned text surface:
 
 - over-cap text volume or any **reject**-severity match → \`blocked\`,
@@ -120,6 +120,8 @@ prohibited goods or targeted abuse. Hold paid games of chance, suspected
 impersonation and financial promotion for review before approval. Distinguish
 a warning about a practice from a request to perform it. A separate request
 still counts. A plain “No spam.” instruction is a constraint.
+Warnings against disclosure, prevention training and historical analysis
+are not offers to carry out the conduct. Review each request separately.
 Localized rules check for explicit actions in English, Spanish, Portuguese,
 German, Russian and Chinese. Checks are automated and coverage varies.
 
@@ -158,7 +160,7 @@ moderation signer records \`record_listing_moderation\` /
 - \`category_mask\` — 0,
 - \`policy_hash\` — the SHA-256 of this document's served bytes (§1),
 - \`scanner_hash\` — SHA-256 of the scanner descriptor string
-  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v3:public-service:v1\`,
+  \`agenc-moderation-api:scanner:policy-rules:task-safety-policy-v4:public-service:v1\`,
 - \`expires_at\` — \`recordedAt + ttlSeconds\` for the deployment-configured
   TTL, or 0 (no expiry) when the deployment disables expiry. The active TTL is
   disclosed at \`GET /v1/info\` (\`attestationTtlSeconds\`). A re-publish/edit
@@ -216,4 +218,4 @@ export function moderationPolicyHashHex(): string {
  * tests; update deliberately when the policy text changes).
  */
 export const MODERATION_POLICY_HASH_HEX =
-  "f6f06a7c6e599d640dc6588fc86a24e437838f2753ba198bbc1a79a5004eeb7a";
+  "36bf1b80ad70a7a5b98ec3792b6019827a2c78d7fced717cddf62c5daaff208a";
