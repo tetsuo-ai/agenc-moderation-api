@@ -6,6 +6,7 @@ import {
   clientIp,
   laneLimit,
   limiterMode,
+  readLimit,
 } from "../src/rate-limit.js";
 import { loadConfig, type ServiceConfig } from "../src/config.js";
 
@@ -127,19 +128,83 @@ describe("a configured shared store that errors holds back what this service pay
       vi.setSystemTime(Date.now() + 5_000);
       fetchMock.mockImplementation(async () => new Response(JSON.stringify([{ result: 1 }, { result: 1 }])));
       expect((await laneLimit(withUpstash, "paid", "task", "203.0.113.7")).allowed).toBe(true);
-      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
     } finally {
       vi.useRealTimers();
     }
   });
 
   it("allows within limit when Upstash returns a healthy count", async () => {
-    // A fresh Response per call — a place is counted three times (the address's, the subject's and the lane's).
+    // A fresh response for each counter.
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => new Response(JSON.stringify([{ result: 1 }, { result: 1 }]), { status: 200 })),
     );
     const decision = await laneLimit(withUpstash, "paid", "task", "203.0.113.7");
     expect(decision.allowed).toBe(true);
+  });
+});
+
+describe("shared window boundaries", () => {
+  const config = { ...BASE, upstashUrl: "https://kv.test", upstashToken: "test", rateLimitPerIp: 30, rateLimitGlobal: 300 };
+  const ip = "192.0.2.1";
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: 1_800_000_000_000 }); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["ip", 30, 0],
+    ["subject", 10, 1],
+    ["open", 225, 2],
+    ["total", 300, 3],
+  ] as const)("remembers the last place in the %s counter", async (counter, last, index) => {
+    let calls = 0;
+    const store = vi.fn(async () => Response.json([{ result: calls++ === index ? last : 1 }, { result: 0 }]));
+    vi.stubGlobal("fetch", store);
+    expect((await laneLimit(config, "other", "first", ip)).allowed).toBe(true);
+    const retry = () => laneLimit(config, "other", counter === "subject" ? "first" : "second",
+      counter === "ip" ? ip : "192.0.2.2", counter !== "open");
+    vi.setSystemTime(Date.now() + 59_999);
+    expect(await retry()).toEqual({
+      allowed: false, retryAfterSeconds: 1, deniedBy: index < 2 ? counter : "global",
+    });
+    expect(store).toHaveBeenCalledTimes(4);
+    if (counter === "open") expect((await laneLimit(config, "other", "third", ip, true)).allowed).toBe(true);
+    vi.setSystemTime(Date.now() + 1);
+    expect((await retry()).allowed).toBe(true);
+  });
+
+  it("checks a shared subject again after an address count finishes", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let calls = 0;
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const key = JSON.parse(String(init.body))[0][1] as string;
+      if (++calls === 1) await gate;
+      return Response.json([{ result: key.includes(":first:") ? 10 : 1 }, { result: 1 }]);
+    });
+    const slow = laneLimit(config, "named", "first", ip, true);
+    expect((await laneLimit(config, "named", "first", "192.0.2.2", true)).allowed).toBe(true);
+    release();
+    expect((await slow).deniedBy).toBe("subject");
+    expect(calls).toBe(4);
+  });
+
+  it("spends no further store commands for full read pools and lanes", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      calls++;
+      return Response.json([{ result: calls === 1 ? 1200 : calls === 4 ? 300 : 1 }, { result: 1 }]);
+    });
+    await readLimit(config, "lookup");
+    expect((await laneLimit(config, "named", "first", ip, true)).allowed).toBe(true);
+    await expect(readLimit(config, "lookup")).rejects.toMatchObject({ httpStatus: 429 });
+    for (let i = 0; i < 10_000; i++) {
+      const decision = await laneLimit(config, "named", String(i), `192.0.${i >> 8}.${i & 255}`, i % 2 === 0);
+      if (decision.allowed) throw new Error("The shared window is full.");
+    }
+    expect(calls).toBe(4);
   });
 });

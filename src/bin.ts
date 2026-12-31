@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { startServer } from "./server.js";
 
-startServer().catch((error) => {
-  console.error(error instanceof Error ? error.message : error);
+startServer().catch(() => {
+  console.error("Could not start the moderation service.");
   process.exit(1);
 });

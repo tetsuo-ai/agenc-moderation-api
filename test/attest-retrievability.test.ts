@@ -248,7 +248,7 @@ describe("attestTask retrievability gate (signer configured)", () => {
   it("REFUSES to attest when no retrievability path succeeds — and never signs", async () => {
     installModeratorKey();
     const target = await canonicalHex(PAYLOAD);
-    // Registry: GET 404 (nothing hosted), ticket mint refused (401).
+    // No published copy.
     state.fetchHandler = (method) => jsonResponse({ ok: false }, method === "GET" ? 404 : 401);
 
     const error = await attestTask(DEPS, { task: TASK, jobSpecHash: target, spec: PAYLOAD }).then(
@@ -292,14 +292,15 @@ describe("attestTask retrievability gate (signer configured)", () => {
     expect(state.fetchCalls.filter((c) => c.method !== "GET")).toHaveLength(0);
   });
 
-  it("PINS an unhosted inline spec (schema-valid envelope, ticket-authorized PUT) BEFORE signing", async () => {
+  it.each(["ticket", "token"])("reads back the published envelope before signing with %s authorization", async mode => {
     const { publicKeyBytes } = installModeratorKey();
     const target = await canonicalHex(PAYLOAD);
     const objectUrl = `${REGISTRY}/api/job-specs/${target}`;
+    let stored: unknown;
     state.fetchHandler = (method, url, init) => {
-      if (method === "GET") return jsonResponse({ ok: false }, 404);
+      if (method === "GET") return stored ? jsonResponse(stored) : jsonResponse({}, 404);
       if (method === "POST" && url === `${REGISTRY}/api/job-spec-upload-tickets`) {
-        // Verify the mint request the way the production registry does.
+        // Check the registry message and the signature over its exact bytes.
         const body = JSON.parse(String(init?.body)) as Record<string, string>;
         expect(body.authority).toBe(state.moderatorAddress);
         expect(body.jobSpecHash).toBe(target);
@@ -333,12 +334,16 @@ describe("attestTask retrievability gate (signer configured)", () => {
         );
       }
       if (method === "PUT" && url === objectUrl) {
-        return jsonResponse({ ok: true, jobSpecHash: target, jobSpecUri: objectUrl, immutable: true }, 201);
+        stored = JSON.parse(String(init?.body));
+        return jsonResponse({ ok: true, jobSpecHash: target }, 201);
       }
-      return jsonResponse({ ok: false }, 500);
+      return jsonResponse({}, 404);
     };
-
-    const result = await attestTask(DEPS, { task: TASK, jobSpecHash: target, spec: PAYLOAD });
+    const result = await attestTask({ ...DEPS, jobSpecRegistryToken: mode === "token" ? "test" : null },
+      { task: TASK, jobSpecHash: target, spec: PAYLOAD });
+    expect(state.fetchCalls.map(call => call.method)).toEqual(
+      mode === "token" ? ["GET", "PUT", "GET"] : ["GET", "POST", "PUT", "GET"],
+    );
     expect(result.attestation).not.toBeNull();
     expect(result.retrievable).toBe(true);
     expect(result.pinned).toBe(true);
@@ -349,9 +354,9 @@ describe("attestTask retrievability gate (signer configured)", () => {
     // and the canonical payload hash re-derives to the content address.
     const put = state.fetchCalls.find((c) => c.method === "PUT");
     expect(put).toBeDefined();
-    expect((put?.init?.headers as Record<string, string>)["x-agenc-job-spec-upload-ticket"]).toBe(
-      "TICKET.SIG",
-    );
+    const headers = new Headers(put?.init?.headers);
+    expect(headers.get("authorization")).toBe(mode === "token" ? "Bearer test" : null);
+    expect(headers.get("x-agenc-job-spec-upload-ticket")).toBe(mode === "ticket" ? "TICKET.SIG" : null);
     const envelope = JSON.parse(String(put?.init?.body)) as {
       schemaVersion: number;
       kind: string;
@@ -373,13 +378,15 @@ describe("attestTask retrievability gate (signer configured)", () => {
     const putIndex = state.events.indexOf(`PUT ${objectUrl}`);
     const sendIndex = state.events.indexOf("sendTransaction");
     expect(putIndex).toBeGreaterThanOrEqual(0);
-    expect(sendIndex).toBeGreaterThan(putIndex);
+    const readIndex = state.events.lastIndexOf(`GET ${objectUrl}`);
+    expect(readIndex).toBeGreaterThan(putIndex);
+    expect(sendIndex).toBeGreaterThan(readIndex);
   });
 
   it("attests via a hash-matching https specUri when the registry has no copy", async () => {
     installModeratorKey();
     const target = await canonicalHex(PAYLOAD);
-    const specUri = "https://specs.example/spec.json";
+    const specUri = `https://specs.example/job-specs/${target}.json`;
     const text = JSON.stringify(PAYLOAD);
     state.fetchHandler = (method) => jsonResponse({ ok: false }, method === "GET" ? 404 : 500);
     state.specUriHandler = async () => ({
@@ -398,7 +405,7 @@ describe("attestTask retrievability gate (signer configured)", () => {
     expect(result.attestation).not.toBeNull();
     expect(result.retrievable).toBe(true);
     expect(result.pinned).toBe(false);
-    expect(result.specRegistryUri).toBe(specUri);
+    expect(result.specRegistryUri).toBeUndefined();
     expect(state.events).toContain(`specUri:${specUri}`);
     expect(state.fetchCalls.filter((c) => c.method !== "GET")).toHaveLength(0);
   });
@@ -417,11 +424,11 @@ describe("attestTask retrievability gate (signer configured)", () => {
     expect(result.attestation).not.toBeNull();
     expect(result.retrievable).toBe(true);
     expect(result.pinned).toBe(false);
-    expect(result.specRegistryUri).toBe(specUri);
+    expect(result.specRegistryUri).toBeUndefined();
     expect(state.fetchCalls).toHaveLength(0);
   });
 
-  it("compat endpoint surfaces the refusal as HTTP 409 { code: SPEC_NOT_RETRIEVABLE, retryable }", async () => {
+  it("compat endpoint surfaces the refusal as HTTP 503 { code: SPEC_NOT_RETRIEVABLE, retryable }", async () => {
     installModeratorKey();
     __resetRateLimiterForTests();
     const text = JSON.stringify(PAYLOAD);
@@ -441,7 +448,7 @@ describe("attestTask retrievability gate (signer configured)", () => {
         body: JSON.stringify({ taskPda: TASK, jobSpecHash: target, text }),
       }),
     );
-    expect(response.status).toBe(409);
+    expect(response.status).toBe(503);
     const body = (await response.json()) as Record<string, unknown>;
     expect(body.ok).toBe(false);
     expect(body.code).toBe("SPEC_NOT_RETRIEVABLE");
@@ -510,7 +517,7 @@ describe("attestTask retrievability gate (signer configured)", () => {
     expect(body.txSignature).not.toBeNull();
     expect(body.retrievable).toBe(true);
     expect(body.pinned).toBe(false);
-    expect(body.specRegistryUri).toBe(jobSpecUri);
+    expect(body.specRegistryUri).toBeUndefined();
     // The URI was fetched through the SSRF guard; no registry write happened.
     expect(state.events).toContain(`specUri:${jobSpecUri}`);
     expect(state.fetchCalls.filter((c) => c.method !== "GET")).toHaveLength(0);
@@ -540,7 +547,7 @@ describe("attestListing retrievability gate (signer configured)", () => {
     expect(result.attestation).not.toBeNull();
     expect(result.retrievable).toBe(true);
     expect(result.pinned).toBe(false);
-    expect(result.specRegistryUri).toBe(specUri);
+    expect(result.specRegistryUri).toBeUndefined();
     expect(state.events).toContain(`specUri:${specUri}`);
     expect(state.events).toContain("sendTransaction");
   });
@@ -552,7 +559,7 @@ describe("attestListing retrievability gate (signer configured)", () => {
       specHash: values.hexToBytes(target),
       specUri: "https://store.example/gone.json",
     };
-    // Registry 404s, ticket mint refused, the on-chain URI is dead.
+    // Neither address serves the spec.
     state.fetchHandler = (method) => jsonResponse({ ok: false }, method === "GET" ? 404 : 401);
     // No specUriHandler: the on-chain URI fetch fails (JobSpecCheckError).
 

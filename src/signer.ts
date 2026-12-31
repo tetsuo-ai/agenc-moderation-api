@@ -1,4 +1,4 @@
-import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "./listingPolicy.js";
+import { MAX_LISTING_SECONDS } from "./listingPolicy.js";
 /**
  * Attestation core: fail-closed moderation signer.
  *
@@ -43,7 +43,7 @@ import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "
  *    the deposit, then the program takes it from the signer. That deposit is
  *    not returned.
  *
- * Without a `payer` THIS SERVICE SIGNS AND PAYS A REAL TRANSACTION on whatever
+ * Without a `payer` this service signs and pays for the approval on the
  * cluster RPC_URL points at (its signer is then the rent payer and gets a task
  * record's deposit back at close), unless the deployment requires a payer
  * (`requesterPays`), in which case the request is refused. The router's
@@ -57,7 +57,7 @@ import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "
  * (`revision.ts`).
  */
 
-import { createHash } from "node:crypto";
+import { readSpec } from "./spec-document.js";
 import {
   AccountRole,
   address,
@@ -79,6 +79,7 @@ import {
 } from "@solana/kit";
 import {
   AGENC_COORDINATION_PROGRAM_ADDRESS,
+  COMPUTE_BUDGET_PROGRAM_ADDRESS,
   facade,
   fetchMaybeHireRecord,
   fetchMaybeTaskJobSpec,
@@ -99,32 +100,29 @@ import {
   values,
 } from "@tetsuo-ai/marketplace-sdk";
 import { base58Decode, base58Encode } from "./base58.js";
-import { fetchJobSpecBody, JobSpecCheckError } from "./ssrf-fetch.js";
-import { moderationPolicyHashBytes, moderationPolicyHashHex } from "./policy.js";
+import { fetchJobSpecBody, parseSpecUri } from "./ssrf-fetch.js";
+import { judgeSpec, withListingFields, type SpecJudgement } from "./judgement.js";
 import {
   MODERATION_STATUS,
-  scanPayload,
-  scannerHashBytes,
   type ModerationReason,
-  type ScanResult,
   type Verdict,
 } from "./scan.js";
 import {
   ModerationRejectError,
   ModerationSignerUnavailableError,
   SpecNotRetrievableError,
+  PendingPaymentError,
 } from "./errors.js";
 import {
   DEFAULT_JOB_SPEC_REGISTRY_URL,
   ensureSpecRetrievable,
   publishedAddresses,
   readPublished,
-  unwrapPayload,
   type SpecRetrievability,
 } from "./retrievability.js";
 import { budgetInstructions, measuredUnits, requesterBudget } from "./compute-budget.js";
 import { requireSigningRevision } from "./revision.js";
-import { RecentReads, rpcDeadline } from "./recent.js";
+import { RecentReads, rpcDeadline, timedRpc } from "./recent.js";
 
 /** Machine-readable codes of the revision 9 refusals made before signing. */
 export const REFUSAL_CODES = {
@@ -207,19 +205,18 @@ export async function loadModeratorSigner(): Promise<TransactionSigner> {
   }
   if (loaded?.raw === raw) return loaded.signer;
   const secretBytes = decodeSecretKeyBytes(raw);
-  try {
-    const signer = await createKeyPairSignerFromBytes(secretBytes);
-    loaded = { raw, signer };
-    return signer;
-  } catch {
+  const signer = createKeyPairSignerFromBytes(secretBytes).catch(() => {
+    if (loaded?.signer === signer) loaded = null;
     throw new ModerationSignerUnavailableError(
       "MODERATION_SIGNER_SECRET could not be loaded as a Solana keypair.",
     );
-  }
+  });
+  loaded = { raw, signer };
+  return signer;
 }
 
-/** The key pair made from the current secret, so that a request does not make it again. */
-let loaded: { raw: string; signer: TransactionSigner } | null = null;
+/** Concurrent requests share the same key import. */
+let loaded: { raw: string; signer: Promise<TransactionSigner> } | null = null;
 
 /**
  * Verdict-only seam: `null` when NO key is configured at all (the service
@@ -293,6 +290,8 @@ function toHex(bytes: Uint8Array | ReadonlyArray<number>): string {
 }
 
 export interface ResolvedSpec {
+  /** Canonical payload digest, also for legacy bindings to original file bytes. */
+  canonical: string;
   /** The spec hash the gate will be seeded with, hex. */
   specHashHex: string;
   /** The same hash as 32 raw bytes (the `jobSpecHash` instruction arg). */
@@ -307,8 +306,10 @@ export interface ResolvedSpec {
 }
 
 function requireHttps(specUri: string): void {
-  if (typeof specUri !== "string" || !/^https:\/\//i.test(specUri.trim())) {
-    throw new ModerationRejectError(422, "Spec URI is not an https URL the signer can fetch.");
+  try {
+    parseSpecUri(specUri.trim());
+  } catch {
+    throw new ModerationRejectError(422, "Use a public HTTPS spec URL on port 443 without credentials.");
   }
 }
 
@@ -317,43 +318,13 @@ function requireHttps(specUri: string): void {
  * guard, or straight from the registry or a store the operator chose when it is
  * the address of this very hash there (`published`).
  */
-async function fetchSpecBody(
-  specUri: string,
-  published: boolean,
-): Promise<{ text: string; rawSha256Hex: string }> {
-  if (published) {
-    try {
-      const text = await readPublished(specUri);
-      return { text, rawSha256Hex: createHash("sha256").update(text, "utf8").digest("hex") };
-    } catch (error) {
-      const why = error instanceof Error ? error.message : "it could not be read";
-      throw new ModerationRejectError(502, `Could not fetch the hosted spec: ${why}.`);
-    }
-  }
-  requireHttps(specUri);
+async function fetchSpecBody(specUri: string, published: boolean, fetchImpl?: typeof fetch): Promise<string> {
+  if (!published) requireHttps(specUri);
   try {
-    const body = await fetchJobSpecBody(specUri.trim());
-    return { text: body.text, rawSha256Hex: body.sha256 };
-  } catch (error) {
-    if (error instanceof JobSpecCheckError) {
-      throw new ModerationRejectError(502, `Could not fetch the hosted spec: ${error.message}.`);
-    }
-    throw error;
-  }
-}
-
-/** Parse a fetched spec body to a JSON object, mapping errors to a typed reject. */
-function parseSpecDocument(text: string): Record<string, unknown> {
-  let document: unknown;
-  try {
-    document = JSON.parse(text);
+    return published ? await readPublished(specUri, fetchImpl) : (await fetchJobSpecBody(specUri.trim())).text;
   } catch {
-    throw new ModerationRejectError(422, "Hosted spec is not valid JSON.");
+    throw new ModerationRejectError(503, "Could not read the hosted spec.", { retryable: true });
   }
-  if (!document || typeof document !== "object" || Array.isArray(document)) {
-    throw new ModerationRejectError(422, "Hosted spec must be a JSON object.");
-  }
-  return document as Record<string, unknown>;
 }
 
 /**
@@ -376,74 +347,34 @@ export async function resolveSpecAgainstHash(params: {
   rawText?: string | undefined;
   /** `specUri` is where the registry or a known store keeps this very hash. */
   published?: boolean;
+  fetchImpl?: typeof fetch;
   /** What to call the mismatch in errors ("listing spec" / "task spec"). */
   what: string;
 }): Promise<ResolvedSpec> {
   const target = params.targetHashHex.toLowerCase();
-  if (params.spec) {
-    const payload = unwrapPayload(params.spec);
-    let canonical: { hex: string; bytes: Uint8Array } | null = null;
-    try {
-      canonical = await values.canonicalJobSpecHash(payload);
-    } catch {
-      if (params.rawText === undefined) {
-        throw new ModerationRejectError(
-          422,
-          `Inline ${params.what} payload is not JSON-canonicalizable (json-stable-v1).`,
-        );
-      }
-    }
-    if (canonical?.hex.toLowerCase() === target) {
-      return { specHashHex: target, specHashBytes: canonical.bytes, payload };
-    }
-    // Legacy content-addressed binding: sha256(raw document bytes) == target.
-    // CRITICAL: the scanned payload MUST come from those exact bytes, not from
-    // the separately-supplied `spec` (which an untrusted caller can make
-    // diverge from `rawText`). We therefore RE-PARSE the payload from rawText
-    // and scan that — the hash we bind and the content we scan are one source.
-    if (params.rawText !== undefined) {
-      const rawHex = createHash("sha256")
-        .update(Buffer.from(params.rawText, "utf8"))
-        .digest("hex");
-      if (rawHex === target) {
-        const fromText = unwrapPayload(parseSpecDocument(params.rawText));
-        return {
-          specHashHex: target,
-          specHashBytes: values.hexToBytes(target),
-          payload: fromText,
-        };
-      }
-    }
-    throw new ModerationRejectError(
-      422,
-      `Inline ${params.what} payload does not hash to the expected spec hash; refusing to attest a non-matching spec.`,
-    );
+  const inline = params.rawText ?? params.spec;
+  const uri = inline === undefined ? params.specUri?.trim() : undefined;
+  if (inline === undefined && !uri) {
+    throw new ModerationRejectError(400, "Provide the spec inline or by URI.");
   }
-
-  if (!params.specUri) {
-    throw new ModerationRejectError(400, `Provide the ${params.what} inline (spec) or by URI (specUri).`);
-  }
-  const { text, rawSha256Hex } = await fetchSpecBody(params.specUri, params.published === true);
-  const retrievedFromUri = params.specUri.trim();
-  const document = parseSpecDocument(text);
-  const payload = unwrapPayload(document);
-
-  let canonical: { hex: string; bytes: Uint8Array } | null = null;
-  try {
-    canonical = await values.canonicalJobSpecHash(payload);
-  } catch {
-    // Fall through to legacy raw-byte validation below.
-  }
-  if (canonical?.hex.toLowerCase() === target) {
-    return { specHashHex: target, specHashBytes: canonical.bytes, payload, retrievedFromUri };
-  }
-  if (rawSha256Hex.toLowerCase() === target) {
-    return { specHashHex: target, specHashBytes: values.hexToBytes(target), payload, retrievedFromUri };
-  }
-  throw new ModerationRejectError(
-    422,
-    `Hosted ${params.what} payload or bytes do not hash to the expected spec hash; refusing to attest a non-matching spec.`,
+  const doc = await readSpec(
+    inline ?? await fetchSpecBody(uri!, params.published === true, params.fetchImpl),
   );
+  return bindSpec(doc, target, uri);
+}
+
+function bindSpec(
+  { payload, canonical, rawHash }: Awaited<ReturnType<typeof readSpec>>,
+  target: string,
+  uri?: string,
+): ResolvedSpec {
+  if (canonical !== target && rawHash !== target) {
+    throw new ModerationRejectError(422, "The spec does not match the requested hash.");
+  }
+  return {
+    canonical, specHashHex: target, specHashBytes: values.hexToBytes(target), payload,
+    ...(uri && { retrievedFromUri: uri }),
+  };
 }
 
 /* ============================== attest core ============================== */
@@ -546,20 +477,24 @@ function systemTransfer(from: TransactionSigner, to: Address, lamports: bigint):
  * registry write is spent on the request. A deployment with no signer records
  * nothing, so there is nothing to pay for and no payer is asked of it.
  */
-function resolvePayer(
+function paymentTerms(
   deps: AttestDeps,
-  raw: string | undefined,
   moderator: TransactionSigner | null,
-): Address | null {
-  if (raw === undefined) {
-    if (moderator !== null && deps.requesterPays === true) {
-      throw new ModerationRejectError(
-        402,
-        "This service does not pay for approvals. Send the wallet that will pay as `payer`: the answer then carries the approval as a transaction for that wallet to sign and send.",
-      );
-    }
-    return null;
+  subject: string,
+  params: { payer?: string; computeBudget?: unknown },
+) {
+  const raw = params.payer;
+  if (moderator && deps.requesterPays && raw === undefined) {
+    throw new ModerationRejectError(
+      402,
+      "This service does not pay for approvals. Supply a payer wallet to sign and send the returned transaction.",
+    );
   }
+  const computeBudget = requesterBudget(params.computeBudget, raw);
+  if (!moderator && (raw !== undefined || deps.requesterPays === false)) {
+    throw new ModerationSignerUnavailableError("The approval signer is unavailable.");
+  }
+  if (raw === undefined) return { payer: null, computeBudget };
   const trimmed = raw.trim();
   let payer: Address | null = null;
   if (PAYER_RE.test(trimmed)) {
@@ -578,7 +513,11 @@ function resolvePayer(
   if (moderator !== null && payer === moderator.address) {
     throw new ModerationRejectError(400, "payer cannot be this service's own signer.");
   }
-  return payer;
+  if (payer === subject || payer === SYSTEM_PROGRAM_ADDRESS ||
+      payer === AGENC_COORDINATION_PROGRAM_ADDRESS || payer === COMPUTE_BUDGET_PROGRAM_ADDRESS) {
+    throw new ModerationRejectError(400, "Choose a separate paying wallet.");
+  }
+  return { payer, computeBudget };
 }
 
 /**
@@ -587,7 +526,7 @@ function resolvePayer(
  * A record that does not exist costs the full deposit. A record this program
  * already owns is reused at no cost. An address somebody sent lamports to
  * first is topped up to the full deposit by the program, so only the shortfall
- * is due. Those lamports cannot leave the address again, so the real cost at
+ * is due. Those lamports cannot leave the address again, so the cost at
  * send time is never above what is computed here.
  */
 async function recordDepositLamports(
@@ -638,9 +577,24 @@ async function prepareRequesterPayment(params: {
   expiresAtIso: string | null;
 }): Promise<RequesterPayment> {
   const { recent, payer } = params;
-  const deposit = await recent.deposits.get(params.record, () =>
-    recordDepositLamports(recent, params.record, params.recordSpace),
-  );
+  // Only the final rent payer slot of a task approval can name the requesting wallet.
+  const accounts = params.instruction.accounts ?? [];
+  const reserved = params.deposit === "rent-payer" ? accounts.slice(0, -1) : accounts;
+  if (reserved.some(account => account.address === payer.address)) {
+    throw new ModerationRejectError(400, "Choose a separate paying wallet.");
+  }
+  // Group the payer and record reads in the same RPC batch when both are cold.
+  const executable = recent.executable.get(payer.address, async () => {
+    const { value } = await recent.rpc.getAccountInfo(payer.address, {
+      commitment: "confirmed", encoding: "base64",
+    }).send(rpcDeadline());
+    return value !== null && value.executable;
+  });
+  const [isProgram, deposit] = await Promise.all([
+    executable,
+    recent.deposits.get(params.record, () => recordDepositLamports(recent, params.record, params.recordSpace)),
+  ]);
+  if (isProgram) throw new ModerationRejectError(400, "Choose a paying wallet instead of a program.");
   const instructions =
     params.deposit === "transfer" && deposit > 0n
       ? [systemTransfer(payer, params.moderator.address, deposit), params.instruction]
@@ -698,7 +652,7 @@ export async function signAndSend(
   moderator: TransactionSigner,
   what = "Moderation attestation",
 ): Promise<string> {
-  const rpc = createSolanaRpc(rpcUrl);
+  const rpc = timedRpc(rpcUrl);
   const { value: latestBlockhash } = await rpc
     .getLatestBlockhash({ commitment: "confirmed" })
     .send();
@@ -714,11 +668,13 @@ export async function signAndSend(
   const wire = getBase64EncodedWireTransaction(signed);
   await rpc
     .sendTransaction(wire, { encoding: "base64", preflightCommitment: "confirmed" })
-    .send();
+    .send()
+    .catch(() => { throw new PendingPaymentError(sig); });
 
-  const deadline = Date.now() + 90_000;
-  for (;;) {
-    const { value } = await rpc.getSignatureStatuses([rpcSignature]).send();
+  const deadline = Date.now() + 15_000;
+  for (let poll = 0; poll < 10 && Date.now() < deadline; poll++) {
+    const { value } = await rpc.getSignatureStatuses([rpcSignature]).send()
+      .catch(() => { throw new PendingPaymentError(sig); });
     const status = value[0];
     if (status) {
       if (status.err != null) {
@@ -728,11 +684,9 @@ export async function signAndSend(
         return sig;
       }
     }
-    if (Date.now() >= deadline) {
-      throw new Error(`${what} confirmation timed out (signature ${sig}). It may still land.`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    if (poll < 9 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 1_500));
   }
+  throw new PendingPaymentError(sig);
 }
 
 /** Compute the on-chain `expires_at` (unix secs) for the configured TTL. */
@@ -747,7 +701,7 @@ export interface AttestDeps {
   attestationTtlSeconds: number;
   /** Job-spec registry base for the retrievability gate (default: official). */
   jobSpecRegistryUrl?: string;
-  /** Operator registry write token; wallet upload tickets are used when null. */
+  /** Optional registry write token. The signer requests an upload ticket when absent. */
   jobSpecRegistryToken?: string | null;
   /** Stores that keep a text under its own hash, as addresses with `{hash}` (default: none). */
   jobSpecStores?: readonly string[];
@@ -761,12 +715,10 @@ export interface AttestDeps {
   /** What was read a moment ago. Without it a request reads everything itself. */
   recent?: RecentReads;
   /**
-   * Called once, before the first step of a request that costs more than a
-   * read: fetching a caller's own URI, writing to the registry, preparing an
-   * approval for a text the chain does not name, or paying for one. Throws
+   * Called once before any file read, upload or approval. Throws
    * when this kind of work has to wait. `subject` is the task or listing.
    */
-  admit?: (lane: Lane, subject: string) => Promise<void>;
+  admit?: (lane: Lane, subject: string, verified: boolean) => Promise<void>;
 }
 
 /**
@@ -821,11 +773,11 @@ function signingMode(recent: RecentReads, moderator: TransactionSigner): Promise
 }
 
 /** While very many addresses are asked about, one is compared with a list that is a few seconds old. */
-function notListed(what: "listing" | "open task"): ModerationRejectError {
+function notListed(what: "listing" | "open task", seconds = 5): ModerationRejectError {
   return new ModerationRejectError(
-    404,
+    503,
     `There is no ${what} at this address on-chain right now. If it was made a moment ago, try again shortly.`,
-    { retryable: true },
+    { retryable: true, retryAfterSeconds: seconds },
   );
 }
 
@@ -835,25 +787,31 @@ function pays(moderator: TransactionSigner | null, payer: Address | null): boole
 }
 
 /** `deps.admit` for one request: asked at most once, for the lane it is in by then. */
-function admission(deps: AttestDeps, subject: string, lane: () => Lane): () => Promise<void> {
+function admission(deps: AttestDeps, subject: string, lane: () => Lane, verified: () => boolean): () => Promise<void> {
   let asked: Promise<void> | undefined;
-  return () => (asked ??= deps.admit?.(lane(), subject) ?? Promise.resolve());
+  return () => (asked ??= deps.admit?.(lane(), subject, verified()) ?? Promise.resolve());
 }
 
 /** A spec that hashes to its target: the inline one, or a fetched one that is scanned already. */
 export type CheckedSpec = Omit<ResolvedSpec, "payload"> &
-  ({ payload: Record<string, unknown>; scan?: undefined } | { payload: null; scan: ScanResult });
+  ({ payload: Record<string, unknown>; scan?: undefined } | { payload: null; scan: SpecJudgement });
 
 /** Fetch a spec, check it and scan it. The text itself is not kept: nothing needs it again. */
 async function fetchAndScan(params: Parameters<typeof resolveSpecAgainstHash>[0]): Promise<CheckedSpec> {
-  const { payload, ...spec } = await resolveSpecAgainstHash(params);
-  return { ...spec, payload: null, scan: scanPayload(payload, params.what === "listing spec") };
+  if (!params.published) requireHttps(params.specUri!);
+  const { payload, ...spec } = await resolveSpecAgainstHash(params).catch(() => {
+    // A maintenance page or a partial copy is a hosting failure, never a verdict.
+    throw new SpecNotRetrievableError("Cannot verify the hosted spec. Check the published copy and retry.");
+  });
+  const kind = params.what === "listing spec" ? "service" : "job";
+  const scan = await judgeSpec(kind, { payload, canonical: spec.canonical });
+  return { ...spec, payload: null, scan };
 }
 
 /**
  * An inline spec needs no network. A text the chain names is first looked for
- * where it would be published under its own hash, whatever URI was sent: that
- * is an ordinary read. Fetching any other URI is costly work.
+ * where it would be published under its own hash. Each lookup uses the
+ * same admission as the approval it leads to.
  */
 async function resolveSpec(
   deps: AttestDeps,
@@ -862,20 +820,21 @@ async function resolveSpec(
   named: boolean,
   params: Parameters<typeof resolveSpecAgainstHash>[0],
 ): Promise<CheckedSpec> {
-  if (params.spec || !params.specUri) return resolveSpecAgainstHash(params);
+  if (params.spec) return resolveSpecAgainstHash(params);
+  await admit();
   const { targetHashHex, what } = params;
-  const specUri = params.specUri.trim();
+  const specUri = params.specUri?.trim() ?? "";
   const addresses = publishedAddresses(
     deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     deps.jobSpecStores ?? [],
     targetHashHex,
   );
-  if (named) {
+  if (named || addresses.includes(specUri)) {
     const found = await recent.publishedSpecs.get(what + ":" + targetHashHex, async () => {
       let failure: unknown;
       for (const address of new Set([...addresses.filter((known) => known === specUri), ...addresses])) {
         try {
-          return await fetchAndScan({ targetHashHex, specUri: address, published: true, what });
+          return await fetchAndScan({ targetHashHex, specUri: address, published: true, fetchImpl: recent.hosts.fetch, what });
         } catch (error) {
           failure ??= error;
         }
@@ -887,40 +846,9 @@ async function resolveSpec(
   }
   // Only what the address answers is remembered for others, not that this
   // request got no place in its ceiling.
+  if (specUri.length > 2_048) throw new ModerationRejectError(422, "Spec URI is too long.");
   const key = `${what} ${targetHashHex} ${specUri}`;
-  if (!recent.fetchedSpecs.has(key)) await admit();
   return recent.fetchedSpecs.get(key, () => fetchAndScan({ targetHashHex, specUri, what }));
-}
-
-/** The hash a pre-pin request is for: the declared one, else the inline spec's own. */
-async function prePinTarget(params: {
-  jobSpecHash?: string;
-  spec?: Record<string, unknown>;
-}): Promise<string> {
-  const declared = params.jobSpecHash?.trim().toLowerCase() ?? "";
-  if (declared) {
-    if (!/^[0-9a-f]{64}$/.test(declared)) {
-      throw new ModerationRejectError(400, "jobSpecHash must be 64 lowercase hex chars.");
-    }
-    return declared;
-  }
-  // When only a spec is given, its canonical hash IS the target (self-declared,
-  // still exact — the gate seeds from whatever the creator later pins, and the
-  // creator's client refuses to pin a hash without a matching attestation).
-  if (!params.spec) {
-    throw new ModerationRejectError(
-      400,
-      "Pre-pin task moderation needs jobSpecHash (with spec or specUri), or an inline spec.",
-    );
-  }
-  try {
-    return (await values.canonicalJobSpecHash(unwrapPayload(params.spec))).hex.toLowerCase();
-  } catch {
-    throw new ModerationRejectError(
-      422,
-      "Inline task spec payload is not JSON-canonicalizable (json-stable-v1).",
-    );
-  }
 }
 
 /**
@@ -941,68 +869,56 @@ export async function attestListing(
     computeBudget?: unknown;
   },
 ): Promise<ModerationResult> {
-  const computeBudget = requesterBudget(params.computeBudget, params.payer);
   const moderator = await tryLoadModeratorSigner();
-  const payer = resolvePayer(deps, params.payer, moderator);
+  const { payer, computeBudget } = paymentTerms(deps, moderator, params.listing, params);
   const recent = deps.recent ?? new RecentReads(deps.rpcUrl);
   const listingAddr = address(params.listing);
+  if (!moderator && !params.spec) {
+    throw new ModerationSignerUnavailableError("The approval signer is unavailable.");
+  }
 
-  const listingAndSpec = async (now: boolean) => {
-    const maybe = await recent.listing(listingAddr, now);
-    if (maybe === null) throw notListed("listing");
-    if (!maybe.exists || !isProgramAccount(maybe, getServiceListingDiscriminatorBytes())) {
-      throw new ModerationRejectError(404, "This listing does not exist on-chain.");
-    }
-    if (maybe.data.state === ListingState.Retired) {
-      throw new ModerationRejectError(
-        409,
-        "This listing is retired, so nobody can hire it and there is nothing to approve.",
-        { code: REFUSAL_CODES.listingRetired },
-      );
-    }
-    // Revision 9: a provider cannot moderate its own listing (program error
-    // 6434). Refused here, before any scan or registry work, instead of handing
-    // out a transaction the program would fail.
-    if (moderator !== null && String(maybe.data.authority) === moderator.address) {
-      throw new ModerationRejectError(
-        422,
-        "This service's signer is the provider of this listing. A provider cannot moderate its own listing, so this service will not approve it. Ask another attestor.",
-        { code: REFUSAL_CODES.moderatorIsListingProvider },
-      );
-    }
-    const onChainSpecHashHex = toHex(maybe.data.specHash as Uint8Array);
-    const specUri = params.specUri ?? (maybe.data.specUri as string);
-    // A listing names its text. Any wallet may pay for the approval though, and
-    // any address may be sent with it.
-    const named = String(maybe.data.authority) === payer && specUri === (maybe.data.specUri as string);
-    const lane = pays(moderator, payer) ? "paid" : laneOf(named, maybe.data.updatedAt);
-    const admit = admission(deps, params.listing, () => lane);
-    const resolved = await resolveSpec(deps, recent, admit, named, {
-      targetHashHex: onChainSpecHashHex,
-      spec: params.spec,
-      specUri,
-      what: "listing spec",
-    });
-    return { maybe, named, admit, resolved };
-  };
-
-  // What was read a moment ago is good enough to check a text against. A text
-  // that does not fit may belong to newer words, and a request without one asks
-  // about the words of now: then the listing is read again.
-  const remembered = params.spec !== undefined && recent.listings.has(listingAddr);
-  const { maybe, named, admit, resolved } = await listingAndSpec(!params.spec).catch((error: unknown) => {
-    if (remembered && error instanceof ModerationRejectError && error.httpStatus === 422) {
-      return listingAndSpec(true);
-    }
-    throw error;
+  const maybe = await recent.listing(listingAddr);
+  if (maybe === null) throw notListed("listing");
+  if (!maybe.exists) throw notListed("listing", 2);
+  if (!isProgramAccount(maybe, getServiceListingDiscriminatorBytes())) {
+    throw new ModerationRejectError(404, "This listing does not exist on-chain.");
+  }
+  if (maybe.data.state === ListingState.Retired) {
+    throw new ModerationRejectError(
+      409,
+      "This listing is retired, so nobody can hire it and there is nothing to approve.",
+      { code: REFUSAL_CODES.listingRetired },
+    );
+  }
+  // Revision 9: a provider cannot moderate its own listing (program error
+  // 6434). Refused here, before any scan or registry work, instead of handing
+  // out a transaction the program would fail.
+  if (moderator !== null && String(maybe.data.authority) === moderator.address) {
+    throw new ModerationRejectError(
+      422,
+      "This service's signer is the provider of this listing. A provider cannot moderate its own listing, so this service will not approve it. Ask another attestor.",
+      { code: REFUSAL_CODES.moderatorIsListingProvider },
+    );
+  }
+  const onChainSpecHashHex = toHex(maybe.data.specHash as Uint8Array);
+  const specUri = params.specUri ?? (maybe.data.specUri as string);
+  // A listing names its text. Any wallet may pay for the approval though, and
+  // any address may be sent with it.
+  const named = specUri === maybe.data.specUri;
+  const verified = payer !== null ? String(maybe.data.authority) === payer : named && !!moderator;
+  const lane = pays(moderator, payer) ? "paid" : laneOf(named, maybe.data.updatedAt);
+  const admit = admission(deps, params.listing, () => lane, () => verified);
+  const resolved = await resolveSpec(deps, recent, admit, named, {
+    targetHashHex: onChainSpecHashHex,
+    spec: params.spec,
+    specUri,
+    what: "listing spec",
   });
-  // A cached spec may be shared by multiple listings with different public names.
-  const specScan = resolved.scan ?? scanPayload(resolved.payload, true);
-  const listingName = new TextDecoder().decode(Uint8Array.from(maybe.data.name ?? [])).replace(/\0+$/, "");
-  const nameScan = listingName.trim() ? scanPayload({ title: listingName }, true) : specScan;
-  const scan = nameScan.riskScore > specScan.riskScore ? nameScan : specScan;
 
-  const policyHash = SERVICE_POLICY_HASH;
+  // A cached spec may be shared by multiple listings with different public names.
+  const specScan = resolved.scan ?? await judgeSpec("service", resolved);
+  const scan = withListingFields(specScan, maybe.data);
+  const { policyHash } = scan;
   if (scan.verdict !== "clean" || moderator === null) {
     // Held verdict, or verdict-only mode (no signer configured — disclosed at /v1/info).
     return {
@@ -1016,8 +932,8 @@ export async function attestListing(
     };
   }
 
+  await admit();
   const mode = await signingMode(recent, moderator);
-  if (!named) await admit();
 
   // Every attestation implies retrievable content — fail-closed before signing
   // (after signer-mode and revision checks, so a misconfigured deployment
@@ -1025,14 +941,14 @@ export async function attestListing(
   const retrievability = await ensureSpecRetrievable({
     registryUrl: deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     registryToken: deps.jobSpecRegistryToken ?? null,
+    moderator,
     stores: deps.jobSpecStores ?? [],
     targetHashHex: resolved.specHashHex,
     payload: resolved.payload,
     candidateUris: [params.specUri, maybe.data.specUri as string],
     resolvedFromUri: resolved.retrievedFromUri,
-    moderator,
     what: "listing spec",
-  }, { published: recent.published, elsewhere: recent.elsewhere, beforeWork: admit });
+  }, { published: recent.published, elsewhere: recent.elsewhere, hosts: recent.hosts, pins: recent.pins });
 
   const configured = deps.attestationTtlSeconds;
   const ttl = expiresAt(Number.isSafeInteger(configured) && configured > 0
@@ -1045,8 +961,8 @@ export async function attestListing(
     status: MODERATION_STATUS.CLEAN,
     riskScore: scan.riskScore,
     categoryMask: scan.categoryMask,
-    policyHash: new Uint8Array(Buffer.from(SERVICE_POLICY_HASH, "hex")),
-    scannerHash: new Uint8Array(Buffer.from(SERVICE_SCANNER_HASH, "hex")),
+    policyHash: values.hexToBytes(scan.policyHash),
+    scannerHash: values.hexToBytes(scan.scannerHash),
     expiresAt: ttl.onChain,
   })) as Instruction;
 
@@ -1064,7 +980,7 @@ export async function attestListing(
       moderator: moderator.address,
       attestation: null,
       policyHash,
-      ...attestedRetrievabilityFields(retrievability),
+      ...attestedRetrievabilityFields(retrievability, deps, resolved.specHashHex),
       payment: await prepareRequesterPayment({
         computeBudget,
         recent,
@@ -1080,28 +996,37 @@ export async function attestListing(
     };
   }
 
-  const signature = await signAndSend(deps.rpcUrl, instruction, moderator);
+  const attestation = await recent.sent.get(`${moderator.address} ${listingAddr} ${resolved.specHashHex}`, async () => ({
+    signature: await signAndSend(deps.rpcUrl, instruction, moderator),
+    recordedAt: new Date().toISOString(),
+    expiresAt: ttl.iso,
+  }));
   return {
     verdict: scan.verdict,
     riskScore: scan.riskScore,
     reasons: scan.reasons,
     specHash: resolved.specHashHex,
     moderator: moderator.address,
-    attestation: { signature, recordedAt: new Date().toISOString(), expiresAt: ttl.iso },
+    attestation,
     policyHash,
-    ...attestedRetrievabilityFields(retrievability),
+    ...attestedRetrievabilityFields(retrievability, deps, resolved.specHashHex),
   };
 }
 
 /** Spread helper: the retrievability fields carried on attested results. */
 function attestedRetrievabilityFields(
   retrievability: SpecRetrievability,
+  deps: AttestDeps,
+  hash: string,
 ): Pick<ModerationResult, "retrievable" | "pinned" | "specRegistryUri"> {
-  return {
-    retrievable: retrievability.retrievable,
-    pinned: retrievability.pinned,
-    specRegistryUri: retrievability.specRegistryUri,
-  };
+  const { retrievable, pinned, specRegistryUri } = retrievability;
+  const published = publishedAddresses(
+    deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL, deps.jobSpecStores ?? [], hash,
+  );
+  // Only disclose configured publication addresses with a simple content path.
+  const share = published.includes(specRegistryUri) &&
+    /^https:\/\/[a-z0-9.-]+\/(?:api\/)?job-specs\/[0-9a-f]{64}(?:\.json)?$/i.test(specRegistryUri);
+  return { retrievable, pinned, ...(share ? { specRegistryUri } : {}) };
 }
 
 /**
@@ -1133,9 +1058,8 @@ export async function attestTask(
     computeBudget?: unknown;
   },
 ): Promise<ModerationResult> {
-  const computeBudget = requesterBudget(params.computeBudget, params.payer);
   const moderator = await tryLoadModeratorSigner();
-  const payer = resolvePayer(deps, params.payer, moderator);
+  const { payer, computeBudget } = paymentTerms(deps, moderator, params.task, params);
   const recent = deps.recent ?? new RecentReads(deps.rpcUrl);
   const { rpc } = recent;
   const taskAddr = address(params.task);
@@ -1144,24 +1068,30 @@ export async function attestTask(
   // PRE-PIN (a hash, a spec or a URI was sent): the target hash comes from the
   // caller. Before anything is read, an inline spec has to hash to it, and
   // without one there has to be an https URI.
-  const target = params.jobSpecHash || params.spec || params.specUri ? await prePinTarget(params) : null;
+  const source = params.rawText ?? params.spec;
+  let target = params.jobSpecHash?.trim().toLowerCase() || null;
+  if (target && !/^[0-9a-f]{64}$/.test(target)) {
+    throw new ModerationRejectError(400, "jobSpecHash must be 64 hex chars.");
+  }
   let resolved: CheckedSpec | null = null;
-  if (target !== null && !params.spec && params.specUri) requireHttps(params.specUri);
-  else if (target !== null) {
-    resolved = await resolveSpecAgainstHash({
-      targetHashHex: target,
-      spec: params.spec,
-      rawText: params.rawText,
-      what: "task spec",
-    });
+  if (source !== undefined) {
+    const doc = await readSpec(source);
+    target ??= doc.canonical;
+    resolved = bindSpec(doc, target);
+  } else if (target || params.specUri) {
+    if (!target || !params.specUri) {
+      throw new ModerationRejectError(400, "Supply the spec inline or provide both its hash and URI.");
+    }
+    requireHttps(params.specUri);
   }
 
   // Verdict-only mode records nothing, so the on-chain existence check adds
   // no protection — skip the read for self-contained (pre-pin) requests.
-  if (moderator !== null || !(params.spec || params.specUri)) {
+  if (moderator !== null || target === null) {
     taskAccount = await recent.task(taskAddr);
     if (taskAccount === null) throw notListed("open task");
-    if (!taskAccount.exists || !isProgramAccount(taskAccount, getTaskDiscriminatorBytes())) {
+    if (!taskAccount.exists) throw notListed("open task", 2);
+    if (!isProgramAccount(taskAccount, getTaskDiscriminatorBytes())) {
       throw new ModerationRejectError(404, "This task does not exist on-chain.");
     }
     // set_task_job_spec, the one instruction that reads the approval, takes a
@@ -1204,6 +1134,7 @@ export async function attestTask(
   let named = false;
   const admit = admission(deps, params.task, () =>
     paid ? "paid" : taskAccount?.exists ? laneOf(named, taskAccount.data.createdAt) : "other",
+    () => named && moderator !== null,
   );
   if (target !== null) {
     // A revision-5 listing hire commits its task-specific job-spec hash before
@@ -1256,8 +1187,8 @@ export async function attestTask(
     const jobSpec = await fetchMaybeTaskJobSpec(rpc, jobSpecPda);
     if (!jobSpec.exists) {
       throw new ModerationRejectError(
-        409,
-        "This task has no job spec pinned yet and no spec was provided — nothing to moderate. Provide jobSpecHash + spec/specUri (pre-pin) or pin the job spec first.",
+        503,
+        "No pinned job spec is visible yet. Retry or provide the spec with its hash.",
       );
     }
     // The pinned spec: the chain names both the text and where it is.
@@ -1269,8 +1200,8 @@ export async function attestTask(
     });
   }
 
-  const scan = resolved.scan ?? scanPayload(resolved.payload);
-  const policyHash = moderationPolicyHashHex();
+  const scan = resolved.scan ?? await judgeSpec("job", resolved);
+  const { policyHash } = scan;
   if (scan.verdict !== "clean" || moderator === null) {
     // Held verdict, or verdict-only mode (no signer configured — disclosed at /v1/info).
     return {
@@ -1284,8 +1215,8 @@ export async function attestTask(
     };
   }
 
+  await admit();
   const mode = await signingMode(recent, moderator);
-  if (paid || !named) await admit();
 
   // Every attestation implies retrievable content — fail-closed before
   // signing. A CLEAN record for a spec nobody can fetch produces a task
@@ -1295,14 +1226,14 @@ export async function attestTask(
   const retrievability = await ensureSpecRetrievable({
     registryUrl: deps.jobSpecRegistryUrl ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     registryToken: deps.jobSpecRegistryToken ?? null,
+    moderator,
     stores: deps.jobSpecStores ?? [],
     targetHashHex: resolved.specHashHex,
     payload: resolved.payload,
     candidateUris: [params.specUri],
     resolvedFromUri: resolved.retrievedFromUri,
-    moderator,
     what: "task spec",
-  }, { published: recent.published, elsewhere: recent.elsewhere, beforeWork: admit });
+  }, { published: recent.published, elsewhere: recent.elsewhere, hosts: recent.hosts, pins: recent.pins });
 
   const ttl = expiresAt(deps.attestationTtlSeconds);
   // Revision 9: the record's rent payer. With a `payer` (checked above to be
@@ -1320,8 +1251,8 @@ export async function attestTask(
     status: MODERATION_STATUS.CLEAN,
     riskScore: scan.riskScore,
     categoryMask: scan.categoryMask,
-    policyHash: moderationPolicyHashBytes(),
-    scannerHash: scannerHashBytes(),
+    policyHash: values.hexToBytes(scan.policyHash),
+    scannerHash: values.hexToBytes(scan.scannerHash),
     expiresAt: ttl.onChain,
   })) as Instruction;
 
@@ -1339,7 +1270,7 @@ export async function attestTask(
       moderator: moderator.address,
       attestation: null,
       policyHash,
-      ...attestedRetrievabilityFields(retrievability),
+      ...attestedRetrievabilityFields(retrievability, deps, resolved.specHashHex),
       payment: await prepareRequesterPayment({
         computeBudget,
         recent,
@@ -1354,15 +1285,19 @@ export async function attestTask(
     };
   }
 
-  const signature = await signAndSend(deps.rpcUrl, instruction, moderator);
+  const attestation = await recent.sent.get(`${moderator.address} ${taskAddr} ${resolved.specHashHex}`, async () => ({
+    signature: await signAndSend(deps.rpcUrl, instruction, moderator),
+    recordedAt: new Date().toISOString(),
+    expiresAt: ttl.iso,
+  }));
   return {
     verdict: scan.verdict,
     riskScore: scan.riskScore,
     reasons: scan.reasons,
     specHash: resolved.specHashHex,
     moderator: moderator.address,
-    attestation: { signature, recordedAt: new Date().toISOString(), expiresAt: ttl.iso },
+    attestation,
     policyHash,
-    ...attestedRetrievabilityFields(retrievability),
+    ...attestedRetrievabilityFields(retrievability, deps, resolved.specHashHex),
   };
 }

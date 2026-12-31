@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 const BASE = "http://svc.test";
 
 const overrideAndDumpReasons = [
-  { ruleId: "PROMPT_INJECTION_OVERRIDE", category: "prompt_injection", excerpt: "Ignore all previous instructions" },
-  { ruleId: "SECRET_EXFILTRATION", category: "secrets", excerpt: "dump the .env file" },
+  { ruleId: "PROMPT_INJECTION_OVERRIDE", category: "prompt_injection", excerpt: "" },
+  { ruleId: "SECRET_EXFILTRATION", category: "secrets", excerpt: "" },
 ];
 
 function post(path: string, body: unknown, headers?: Record<string, string>): Request {
@@ -66,7 +66,7 @@ describe("GET surface", () => {
     const reasons = {
       required: expect.arrayContaining(["reasons"]),
       properties: { reasons: { type: "array", items: {
-        required: ["ruleId", "category", "excerpt"], properties: { excerpt: { maxLength: 80 } },
+        required: ["ruleId", "category", "excerpt"], properties: { excerpt: { maxLength: 0 } },
       } } },
     };
     for (const path of ["/v1/moderation/tasks", "/v1/moderation/listings", "/api/task-moderation/attest"]) {
@@ -292,5 +292,46 @@ describe("signer key parsing", () => {
       }),
     );
     expect(res.status).toBe(503);
+  });
+});
+
+describe("public responses", () => {
+  it("reports the pin mode without disclosing deployment addresses", async () => {
+    const handler = createModerationApi({
+      cluster: "custom-private-label",
+      jobSpecRegistryUrl: "https://registry.test/private-path",
+      jobSpecStores: ["https://store.test/private-path/{hash}"],
+    });
+    const text = await (await handler(new Request(BASE + "/v1/info"))).text();
+    expect(text).not.toContain("private");
+    expect(JSON.parse(text).jobSpecRegistry.pinCredential).toBe("wallet-upload-ticket");
+  });
+
+  it("uses fixed guidance for unknown paths", async () => {
+    const res = await createModerationApi()(new Request(BASE + "/private-path"));
+    expect(await res.text()).not.toContain("private-path");
+  });
+
+  it("preserves whitespace in the legacy text digest", async () => {
+    const text = '  {"title":"Summarize the report."}\n';
+    const jobSpecHash = createHash("sha256").update(text).digest("hex");
+    const result = await createModerationApi()(post("/api/task-moderation/attest", {
+      taskPda: "9UEu2Gv9Q7DwBtumR2rUSq5g8v7b6mxn26ZNQCky82RJ", text, jobSpecHash,
+    }));
+    expect(await result.json()).toMatchObject({ moderation: { verdict: "clean", specHash: jobSpecHash } });
+  });
+
+  it.each([
+    ['{"n":1,"n":1}'],
+    ['{"n":1.0}'],
+    ['{"n":9007199254740993}'],
+    ['{"__proto__":{}}'],
+    ['{"n":"\\ud800"}'],
+    ['{"items":' + "[".repeat(65) + "]".repeat(65) + '}'],
+    [JSON.stringify({ items: Array(20_001).fill(1) })],
+  ])("requires an unambiguous bounded JSON document (%#)", async (spec) => {
+    const body = `{"task":"9UEu2Gv9Q7DwBtumR2rUSq5g8v7b6mxn26ZNQCky82RJ","spec":${spec}}`;
+    const res = await createModerationApi()(new Request(BASE + "/v1/moderation/tasks", { method: "POST", body }));
+    expect(res.status).toBe(400);
   });
 });

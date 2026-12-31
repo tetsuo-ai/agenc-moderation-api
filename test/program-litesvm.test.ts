@@ -69,26 +69,33 @@ vi.mock("@solana/kit", async (importOriginal) => {
     if (!rpcState.svm) throw new Error("no VM");
     return rpcState.svm;
   };
+  const readAccount = (pubkey: Address) => ({
+    send: async () => {
+      const account = vm().getAccount(pubkey);
+      return {
+        context: { slot: 1n },
+        value: account.exists
+          ? {
+              data: [Buffer.from(account.data).toString("base64"), "base64"],
+              owner: account.programAddress,
+              lamports: account.lamports,
+              space: account.space,
+              executable: account.executable,
+              rentEpoch: 0n,
+            }
+          : null,
+      };
+    },
+  });
   return {
     ...actual,
     createSolanaRpc: () => ({
-      getAccountInfo: (pubkey: Address) => ({
-        send: async () => {
-          const account = vm().getAccount(pubkey);
-          return {
-            context: { slot: 1n },
-            value: account.exists
-              ? {
-                  data: [Buffer.from(account.data).toString("base64"), "base64"],
-                  owner: account.programAddress,
-                  lamports: account.lamports,
-                  space: account.space,
-                  executable: account.executable,
-                  rentEpoch: 0n,
-                }
-              : null,
-          };
-        },
+      getAccountInfo: readAccount,
+      getMultipleAccounts: (accounts: Address[]) => ({
+        send: async () => ({
+          context: { slot: 1n },
+          value: await Promise.all(accounts.map(async account => (await readAccount(account).send()).value)),
+        }),
       }),
       getMinimumBalanceForRentExemption: (size: bigint) => ({
         send: async () => vm().minimumBalanceForRentExemption(size),

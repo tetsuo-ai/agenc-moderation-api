@@ -4,8 +4,8 @@
  * seams (no live network, no signer env).
  */
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
-import { generateKeyPairSigner } from "@solana/kit";
+import { describe, expect, it, vi } from "vitest";
+import { generateKeyPairSigner, getCompiledTransactionMessageDecoder, getTransactionDecoder } from "@solana/kit";
 import { values } from "@tetsuo-ai/marketplace-sdk";
 import {
   ensureSpecRetrievable,
@@ -235,9 +235,14 @@ describe("ensureSpecRetrievable", () => {
   it("pins with an operator registry token (Bearer) — no upload ticket minted", async () => {
     const target = await canonicalHex(PAYLOAD);
     const objectUrl = `${REGISTRY}/api/job-specs/${target}`;
-    const { impl, calls } = fetchStub((method, url) => {
-      if (method === "GET") return jsonResponse({ ok: false }, 404);
+    const key = await generateKeyPairSigner();
+    const signMessages = vi.fn(key.signMessages);
+    const moderator = { ...key, signMessages };
+    let stored: unknown;
+    const { impl, calls } = fetchStub((method, url, init) => {
+      if (method === "GET") return stored ? jsonResponse(stored) : jsonResponse({}, 404);
       if (method === "PUT" && url === objectUrl) {
+        stored = JSON.parse(String(init?.body));
         return jsonResponse({ ok: true, jobSpecHash: target, jobSpecUri: objectUrl }, 201);
       }
       return jsonResponse({ ok: false }, 500);
@@ -248,7 +253,7 @@ describe("ensureSpecRetrievable", () => {
         registryToken: "operator-token",
         targetHashHex: target,
         payload: PAYLOAD,
-        moderator: null,
+        moderator,
         what: "task spec",
       },
       { fetchImpl: impl },
@@ -259,7 +264,7 @@ describe("ensureSpecRetrievable", () => {
     const headers = put?.init?.headers as Record<string, string>;
     expect(headers.authorization).toBe("Bearer operator-token");
     expect(headers["x-agenc-job-spec-upload-ticket"]).toBeUndefined();
-    // No ticket POST happened.
+    expect(signMessages).not.toHaveBeenCalled();
     expect(calls.filter((c) => c.method === "POST")).toHaveLength(0);
     // The published envelope is exactly the registry's schema shape.
     const envelope = JSON.parse(String(put?.init?.body)) as Record<string, unknown>;
@@ -279,9 +284,12 @@ describe("ensureSpecRetrievable", () => {
   it("pins via a wallet-scoped upload ticket when no token is configured", async () => {
     const target = await canonicalHex(PAYLOAD);
     const objectUrl = `${REGISTRY}/api/job-specs/${target}`;
-    const moderator = await generateKeyPairSigner();
+    const key = await generateKeyPairSigner();
+    const signMessages = vi.fn(key.signMessages);
+    const moderator = { ...key, signMessages };
+    let stored: unknown;
     const { impl, calls } = fetchStub((method, url, init) => {
-      if (method === "GET") return jsonResponse({ ok: false }, 404);
+      if (method === "GET") return stored ? jsonResponse(stored) : jsonResponse({}, 404);
       if (method === "POST" && url === `${REGISTRY}/api/job-spec-upload-tickets`) {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
         expect(body.authority).toBe(moderator.address);
@@ -301,6 +309,7 @@ describe("ensureSpecRetrievable", () => {
         );
       }
       if (method === "PUT" && url === objectUrl) {
+        stored = JSON.parse(String(init?.body));
         return jsonResponse({ ok: true, jobSpecHash: target, jobSpecUri: objectUrl }, 201);
       }
       return jsonResponse({ ok: false }, 500);
@@ -317,9 +326,53 @@ describe("ensureSpecRetrievable", () => {
       { fetchImpl: impl },
     );
     expect(result).toEqual({ retrievable: true, pinned: true, specRegistryUri: objectUrl });
+    expect(calls.map(call => call.method)).toEqual(["GET", "POST", "PUT", "GET"]);
+    const ticket = JSON.parse(String(calls[1]!.init?.body));
+    expect(target).toMatch(/^[a-f0-9]{64}$/);
+    const message = [
+      "AgenC job-spec upload ticket v1",
+      `authority=${key.address}`,
+      "agentPda=",
+      `jobSpecHash=${target}`,
+      `issuedAt=${new Date(ticket.issuedAt).toISOString()}`,
+    ].join("\n");
+    expect(ticket.message).toBe(message);
+    expect(signMessages).toHaveBeenCalledTimes(1);
+    const bytes = Buffer.from(signMessages.mock.calls[0]![0][0]!.content);
+    expect(bytes.toString("utf8")).toBe(message);
+    // For every suffix the fixed "Ag" declares a legacy message with 103
+    // read-only signers out of 65. As a wire count, 65 signatures alone
+    // exceed the 1232-byte transaction limit.
+    expect([...bytes.subarray(0, 2)]).toEqual([65, 103]);
+    expect(bytes[1]!).toBeGreaterThan(bytes[0]!);
+    expect(bytes[0]! * 64).toBeGreaterThan(1232);
+    expect(() => getCompiledTransactionMessageDecoder().decode(bytes)).toThrow();
+    expect(() => getTransactionDecoder().decode(bytes)).toThrow();
     const put = calls.find((c) => c.method === "PUT");
     const headers = put?.init?.headers as Record<string, string>;
     expect(headers["x-agenc-job-spec-upload-ticket"]).toBe("TICKET.SIG");
+  });
+
+  it("stops when the registry declines a ticket", async () => {
+    const target = await canonicalHex(PAYLOAD);
+    const moderator = await generateKeyPairSigner();
+    const { impl, calls } = fetchStub(() => jsonResponse({}, 404));
+    await expect(ensureSpecRetrievable({
+      registryUrl: REGISTRY, registryToken: null, targetHashHex: target,
+      payload: PAYLOAD, moderator, what: "task spec",
+    }, { fetchImpl: impl })).rejects.toBeInstanceOf(SpecNotRetrievableError);
+    expect(calls.map(call => call.method)).toEqual(["GET", "POST"]);
+  });
+
+  it("waits for the published copy to be readable", async () => {
+    const target = await canonicalHex(PAYLOAD);
+    const { impl, calls } = fetchStub(method => method === "PUT"
+      ? jsonResponse({ jobSpecHash: target }, 201) : jsonResponse({}, 404));
+    await expect(ensureSpecRetrievable({
+      registryUrl: REGISTRY, registryToken: "test", targetHashHex: target,
+      payload: PAYLOAD, moderator: null, what: "task spec",
+    }, { fetchImpl: impl })).rejects.toBeInstanceOf(SpecNotRetrievableError);
+    expect(calls.map(call => call.method)).toEqual(["GET", "PUT", "GET"]);
   });
 
   it("cannot pin a raw-bytes (non-canonical) binding and refuses with guidance", async () => {
@@ -343,7 +396,7 @@ describe("ensureSpecRetrievable", () => {
     expect(calls.filter((c) => c.method === "PUT")).toHaveLength(0);
   });
 
-  it("refuses (409, retryable, coded) when NOTHING is retrievable or pinnable", async () => {
+  it("refuses (503, retryable, coded) when NOTHING is retrievable or pinnable", async () => {
     const target = await canonicalHex(PAYLOAD);
     const { impl } = fetchStub((method) =>
       // Registry 404s the GET, refuses the ticket mint (401).
@@ -370,11 +423,21 @@ describe("ensureSpecRetrievable", () => {
     );
     expect(error).toBeInstanceOf(SpecNotRetrievableError);
     const rejected = error as SpecNotRetrievableError;
-    expect(rejected.httpStatus).toBe(409);
+    expect(rejected.httpStatus).toBe(503);
     expect(rejected.code).toBe("SPEC_NOT_RETRIEVABLE");
     expect(rejected.retryable).toBe(true);
     expect(rejected.message).toContain("SPEC_NOT_RETRIEVABLE");
-    expect(rejected.message).toContain(`${REGISTRY}/api/job-specs/${target}`);
-    expect(rejected.message).toContain("https://gone.example/spec.json");
+    expect(rejected.message).not.toContain(REGISTRY);
+    expect(rejected.message).not.toContain("gone.example");
   });
+});
+
+it("requires the same payload even when the original file hash also matches", async () => {
+  const payload = { version: 1, payload: PAYLOAD };
+  const targetHashHex = await canonicalHex(payload);
+  const { impl } = fetchStub(() => new Response(values.canonicalJobSpecJson(payload)));
+  // A file read selects the inner payload. The approved payload includes both fields.
+  await expect(ensureSpecRetrievable({
+    registryUrl: REGISTRY, registryToken: null, targetHashHex, payload, what: "task spec",
+  }, { fetchImpl: impl })).rejects.toBeInstanceOf(SpecNotRetrievableError);
 });

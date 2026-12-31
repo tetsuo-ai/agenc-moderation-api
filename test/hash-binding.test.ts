@@ -83,3 +83,28 @@ describe("resolveSpecAgainstHash (inline)", () => {
     ).rejects.toMatchObject({ httpStatus: 400 });
   });
 });
+
+describe("spec document identity", () => {
+  it("keeps an ordinary payload field with its sibling text", async () => {
+    const spec = { title: "Summarize the report.", payload: { count: 2 } };
+    const result = await resolveSpecAgainstHash({ targetHashHex: await canonicalHex(spec), spec, what: "task spec" });
+    expect(result.payload).toEqual(spec);
+  });
+
+  it("checks the declared digest on a published envelope", async () => {
+    const spec = {
+      integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: "00".repeat(32) },
+      payload: PAYLOAD,
+    };
+    await expect(resolveSpecAgainstHash({
+      targetHashHex: await canonicalHex(PAYLOAD), spec, what: "task spec",
+    })).rejects.toMatchObject({ httpStatus: 422 });
+  });
+
+  it("takes a snapshot of the exact JSON used for hashing", async () => {
+    const spec = { parts: [{ title: "Summarize the report." }] };
+    const result = await resolveSpecAgainstHash({ targetHashHex: await canonicalHex(spec), spec, what: "task spec" });
+    expect(result.payload).toEqual(spec);
+    expect(result.payload.parts).not.toBe(spec.parts);
+  });
+});

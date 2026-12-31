@@ -142,14 +142,14 @@ export class FakeNetwork {
         return Response.json({ jobSpecHash: hash });
       }
       return this.specs.has(hash)
-        ? Response.json({ payload: this.specs.get(hash) })
+        ? Response.json({ integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: hash }, payload: this.specs.get(hash) })
         : Response.json({ ok: false }, { status: 404 });
     }
     const text = /^https:\/\/texts\.test\/job-specs\/([0-9a-f]{64})\.json$/.exec(url);
     if (text) {
       this.count(`texts ${method}`);
       return this.texts.has(text[1]!)
-        ? Response.json({ payload: this.texts.get(text[1]!) })
+        ? Response.json({ integrity: { algorithm: "sha256", canonicalization: "json-stable-v1", payloadHash: text[1] }, payload: this.texts.get(text[1]!) })
         : Response.json({ ok: false }, { status: 404 });
     }
     if (url !== RPC) throw new Error(`unexpected fetch: ${method} ${url}`);

@@ -6,8 +6,8 @@
  * instances an address gets at most its limit from each. One IPv6 customer
  * holds a whole /64, so a /64 counts as one address.
  *
- * FOR EVERYONE TOGETHER, only before work that costs more than a read (see
- * `Lane` in signer.ts). Each lane has a ceiling of its own. One address gets at
+ * Count batches of chain reads, then file work and approvals by lane.
+ * Each lane has a ceiling of its own. One address gets at
  * most its own limit of places in it, and one task or listing at most
  * {@link PER_SUBJECT}. When the Upstash REST env vars are set these counters
  * live in shared storage and hold across serverless instances; a ceiling that
@@ -19,8 +19,10 @@
  * instance's own count.
  */
 
+import { createHmac } from "node:crypto";
 import type { ServiceConfig } from "./config.js";
 import type { Lane } from "./signer.js";
+import { LimitReachedError } from "./errors.js";
 
 export interface RateDecision {
   allowed: boolean;
@@ -61,8 +63,7 @@ const addressWindows: Windows = new Map();
 /** Apart from the addresses, so that very many of those push no ceiling out. */
 const laneWindows: Windows = new Map();
 
-function localIncr(windows: Windows, key: string, windowMs: number): WindowEntry {
-  const now = Date.now();
+function localIncr(windows: Windows, key: string, windowMs: number, now = Date.now()): WindowEntry {
   const existing = windows.get(key);
   if (existing && existing.resetAt > now) {
     existing.count += 1;
@@ -95,6 +96,7 @@ async function upstashIncr(
   try {
     const response = await fetch(`${url}/pipeline`, {
       method: "POST",
+      redirect: "error",
       headers: {
         authorization: `Bearer ${token}`,
         "content-type": "application/json",
@@ -103,12 +105,17 @@ async function upstashIncr(
         ["INCR", key],
         ["PEXPIRE", key, String(windowMs), "NX"],
       ]),
-      signal: AbortSignal.timeout(2_000),
+      signal: AbortSignal.timeout(1_000),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => {});
+      return null;
+    }
     const parsed = (await response.json()) as Array<{ result?: unknown }>;
     const count = parsed?.[0]?.result;
-    return typeof count === "number" && Number.isFinite(count) ? count : null;
+    const expiry = parsed?.[1]?.result;
+    return typeof count === "number" && Number.isSafeInteger(count) && count > 0 &&
+      (expiry === 0 || expiry === 1) ? count : null;
   } catch {
     return null;
   }
@@ -126,19 +133,30 @@ export function addressLimit(config: ServiceConfig, ip: string): RateDecision {
 
 /** Ceilings known to be reached, by key, until their window ends. */
 const reached = new Map<string, number>();
+// Keep the few per-class budgets independent of the address and subject maps.
+const attempts: Windows = new Map();
+let saturatedUntil = 0;
 
 /** After a store that did not answer, nobody waits for it again until then. */
 const STORE_PAUSE_MS = 5_000;
 let storePausedUntil = 0;
 
 function reach(key: string, until: number): { retryAfterSeconds: number } {
-  reached.set(key, until);
-  if (reached.size > MAX_WINDOWS) reached.delete(reached.keys().next().value!);
+  // A late reply from the previous window cannot reopen this one.
+  if (until > Date.now()) {
+    if (reached.size >= MAX_WINDOWS) {
+      for (const [id, end] of reached) if (end <= Date.now()) reached.delete(id);
+    }
+    // Never evict a live refusal even with unusually long configured windows.
+    if (reached.size < MAX_WINDOWS) reached.set(key, Math.max(until, reached.get(key) ?? 0));
+    else saturatedUntil = Math.max(saturatedUntil, until);
+  }
   return { retryAfterSeconds: secondsUntil(until) };
 }
 
 /** When a ceiling that is known to be reached opens again, or null. */
 function closedUntil(key: string): number | null {
+  if (saturatedUntil > Date.now()) return saturatedUntil;
   const until = reached.get(key);
   if (until === undefined) return null;
   if (until > Date.now()) return until;
@@ -152,46 +170,87 @@ async function count(
   key: string,
   limit: number,
   exact: boolean,
+  bucket = Math.floor(Date.now() / config.rateLimitWindowMs),
 ): Promise<{ retryAfterSeconds: number; storeError?: true } | null> {
   const windowMs = config.rateLimitWindowMs;
   if (config.upstashUrl && config.upstashToken) {
-    const bucket = Math.floor(Date.now() / windowMs);
+    // Instances agree within a window. No visitor address goes to shared storage.
+    const sharedKey = key.includes(":ip:")
+      ? key.slice(0, key.indexOf(":ip:") + 4) + createHmac("sha256", config.upstashToken)
+          .update(`moderation-limit:${bucket}:${key}`).digest("hex")
+      : key;
     const shared =
       Date.now() < storePausedUntil
         ? null
         : await upstashIncr(
             config.upstashUrl,
             config.upstashToken,
-            `agenc-moderation:${key}:${bucket}`,
+            `agenc-moderation:${sharedKey}:${bucket}`,
             windowMs,
           );
-    if (shared !== null) return shared <= limit ? null : reach(key, (bucket + 1) * windowMs);
+    if (shared !== null) {
+      // The request that took the last place may continue. Later ones wait locally.
+      if (shared >= limit) {
+        const full = reach(key, (bucket + 1) * windowMs);
+        if (shared > limit) return full;
+      }
+      return null;
+    }
     if (Date.now() >= storePausedUntil) storePausedUntil = Date.now() + STORE_PAUSE_MS;
-    if (exact) return { retryAfterSeconds: STORE_PAUSE_MS / 1_000, storeError: true };
+    if (exact) return { retryAfterSeconds: secondsUntil(storePausedUntil), storeError: true };
   }
   const local = localIncr(laneWindows, key, windowMs);
   return local.count > limit ? reach(key, local.resetAt) : null;
 }
 
-/** A place for one piece of costly work on `subject` (a task or listing) in its lane, asked for from `ip`. */
+/** One counter per outgoing batch. A list hit has capacity even after ordinary lookups stop. */
+const READ_LIMITS = { lookup: 1200, listed: 2400, list: 120 };
+export type ReadPool = keyof typeof READ_LIMITS;
+export async function readLimit(config: ServiceConfig, pool: ReadPool): Promise<void> {
+  const key = `reads:${pool}`;
+  const until = closedUntil(key);
+  const denied = until === null
+    ? await count(config, key, READ_LIMITS[pool], false)
+    : { retryAfterSeconds: secondsUntil(until) };
+  if (denied) throw new LimitReachedError("Too many chain reads. Retry shortly.", denied.retryAfterSeconds);
+}
+
+/** The chain can qualify a request for the last quarter. Every request counts against the total. */
 export async function laneLimit(
   config: ServiceConfig,
   lane: Lane,
   subject: string,
   ip: string,
+  verified = false,
 ): Promise<RateDecision> {
-  const counts = [
+  const total = config.rateLimitGlobal;
+  const open = total - Math.floor(total / 4);
+  const counts: Array<[string, number, "ip" | "subject" | "global"]> = [
     [`${lane}:ip:${addressKey(ip)}`, config.rateLimitPerIp, "ip"],
     [`${lane}:${subject}`, PER_SUBJECT, "subject"],
-    [lane, config.rateLimitGlobal, "global"],
-  ] as const;
-  // Nothing is counted for a request that one of them refuses anyway.
-  for (const [key, , deniedBy] of counts) {
-    const until = closedUntil(key);
-    if (until !== null) return { allowed: false, retryAfterSeconds: secondsUntil(until), deniedBy };
-  }
-  for (const [key, limit, deniedBy] of counts) {
-    const denied = await count(config, key, limit, lane === "paid");
+  ];
+  if (!verified && open < total) counts.push([`${lane}:open`, open, "global"]);
+  counts.push([lane, total, "global"]);
+  const now = Date.now();
+  const bucket = Math.floor(now / config.rateLimitWindowMs);
+  const end = (bucket + 1) * config.rateLimitWindowMs;
+  for (const [index, [key, limit, deniedBy]] of counts.entries()) {
+    // Another request may have filled any remaining counter during the last await.
+    for (let i = index; i < counts.length; i++) {
+      const [id, , by] = counts[i]!;
+      const until = closedUntil(id);
+      if (until !== null) return { allowed: false, retryAfterSeconds: secondsUntil(until), deniedBy: by };
+    }
+    if (index === 0) {
+      // Bound attempts even when most are refused at the subject check. Align
+      // this budget with shared windows so a bucket cannot span two budgets.
+      const duration = limiterMode(config) === "shared" ? end - now : config.rateLimitWindowMs;
+      const used = localIncr(attempts, `${lane}:${verified}`, duration, now);
+      if (used.count > Math.max(100, total * 2)) {
+        return { allowed: false, retryAfterSeconds: secondsUntil(used.resetAt), deniedBy: "global" };
+      }
+    }
+    const denied = await count(config, key, limit, lane === "paid", bucket);
     if (denied) {
       return {
         allowed: false,
@@ -244,5 +303,7 @@ export function __resetRateLimiterForTests(): void {
   addressWindows.clear();
   laneWindows.clear();
   reached.clear();
+  attempts.clear();
+  saturatedUntil = 0;
   storePausedUntil = 0;
 }

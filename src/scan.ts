@@ -1,5 +1,3 @@
-import { screenService, reviewText } from "./serviceRules.js";
-import { scanListing } from "./listingScanner.js";
 /**
  * Deterministic marketplace moderation (task-safety-policy-v4).
  * Scan requests for abusive actions. Workers run ordinary development tasks
@@ -7,6 +5,10 @@ import { scanListing } from "./listingScanner.js";
  */
 
 import { createHash } from "node:crypto";
+import { checkReason } from "./excerpt.js";
+import { screenService, reviewText } from "./serviceRules.js";
+import { scanListing } from "./listingScanner.js";
+import { MAX_DEPTH, MAX_NODES } from "./spec-document.js";
 
 /**
  * `task_moderation_status::*` (agenc-coordination `state.rs`). The on-chain
@@ -226,14 +228,9 @@ const POLICY_RULES: PolicyRule[] = [
   },
 ];
 
-/**
- * Scanner descriptor for THIS service. Versioned distinctly from the storefront
- * (`agenc-moderation-api:scanner:policy-rules:<v>:v1`) and the agenc.ag
- * first-party signer (`agenc-ag-moderation:...:listing-task:v1`) so a verifier
- * can tell which scanner produced an attestation from `scanner_hash` alone.
- */
+/** Task records identify the scanner by the digest of this versioned descriptor. */
 const TASK_SAFETY_POLICY_VERSION = "task-safety-policy-v4";
-export const SCANNER_DESCRIPTOR = `agenc-moderation-api:scanner:policy-rules:${TASK_SAFETY_POLICY_VERSION}:public-service:v1`;
+export const SCANNER_DESCRIPTOR = `agenc-moderation-api:scanner:policy-rules:${TASK_SAFETY_POLICY_VERSION}:public-service:v3`;
 
 /** sha256 of the stable scanner descriptor — the on-chain `scanner_hash` (32 bytes). */
 export function scannerHashBytes(): Uint8Array {
@@ -247,109 +244,51 @@ export function scannerHashHex(): string {
 const MAX_TEXT_INPUTS = 256;
 const TRUNCATED_INPUT_CATEGORY_BIT = 1n << 5n;
 
-/**
- * Structured execution-plan fields excluded from prose scanning. These fields
- * legitimately name secret/env/shell patterns in deny lists or transport
- * config. Unexpected `execution.*` fields are still scanned.
- */
-const KIT_SPEC_UNSCANNED_EXECUTION_KEYS = new Set([
-  "adapter",
-  "allowedDomains",
-  "allowedHostnames",
-  "allowedHosts",
-  "allowedTools",
-  "args",
-  "blockedCommands",
-  "blockedEnvPrefixes",
-  "blockedHosts",
-  "command",
-  "container",
-  "deniedTools",
-  "env",
-  "environment",
-  "forbiddenCommands",
-  "forbiddenToolGroups",
-  "image",
-  "network",
-  "permissions",
-  "resourceLimits",
-  "runtime",
-  "sandbox",
-  "timeout",
-  "timeoutMs",
-  "toolAllowlist",
-  "toolDenylist",
-  "transport",
-]);
-
 interface SpecTextInput {
   source: string;
   value: string;
 }
 
-interface SpecTextCollection {
-  inputs: SpecTextInput[];
-  truncated: boolean;
-}
-
-function collectStringsRecursively(value: unknown, path: string, out: SpecTextInput[]): boolean {
-  if (typeof value === "string") {
-    if (!value.trim()) return false;
-    if (out.length >= MAX_TEXT_INPUTS) return true;
-    out.push({ source: path, value });
-    return false;
-  }
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries()) {
-      if (collectStringsRecursively(item, `${path}[${index}]`, out)) return true;
-    }
-    return false;
-  }
-  if (value && typeof value === "object") {
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (collectStringsRecursively(item, `${path}.${key}`, out)) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * The text surface the scanner sees: every string value in the PAYLOAD
- * recursively, except known execution-plan config fields on kit-shaped
- * payloads. Non-kit payloads are scanned over all string values recursively.
- */
-function collectSpecTextInputReport(payload: Record<string, unknown>): SpecTextCollection {
-  const out: SpecTextInput[] = [];
-  const kitShaped =
-    payload.kind === "agenc.marketplace.jobSpec" ||
-    typeof payload.title === "string" ||
-    typeof payload.shortDescription === "string";
-  if (!kitShaped) {
-    return { inputs: out, truncated: collectStringsRecursively(payload, "spec", out) };
-  }
-  let truncated = false;
-  for (const [key, value] of Object.entries(payload)) {
-    if (key === "execution" && value && typeof value === "object" && !Array.isArray(value)) {
-      for (const [executionKey, executionValue] of Object.entries(value as Record<string, unknown>)) {
-        if (KIT_SPEC_UNSCANNED_EXECUTION_KEYS.has(executionKey)) continue;
-        truncated ||= collectStringsRecursively(
-          executionValue,
-          `spec.execution.${executionKey}`,
-          out,
-        );
-        if (truncated) break;
+/** Collect the whole JSON tree, including execution settings and extension fields. */
+function collectSpecTextInputReport(payload: Record<string, unknown>) {
+  const inputs: SpecTextInput[] = [];
+  const keys = new Set<string>();
+  const seen = new WeakSet<object>();
+  let nodes = 0;
+  function visit(value: unknown, path: string, depth: number): boolean {
+    if (++nodes > MAX_NODES || depth > MAX_DEPTH) return false;
+    if (typeof value === "string" && value.trim()) {
+      if (inputs.length >= MAX_TEXT_INPUTS) return false;
+      inputs.push({ source: path, value });
+    } else if (value && typeof value === "object") {
+      if (seen.has(value)) return false;
+      seen.add(value);
+      if (Array.isArray(value)) {
+        for (const [index, item] of value.entries()) {
+          if (!visit(item, `${path}[${index}]`, depth + 1)) return false;
+        }
+      } else {
+        for (const [key, item] of Object.entries(value)) {
+          if (key.trim()) keys.add(key);
+          if (keys.size > MAX_TEXT_INPUTS || !visit(item, `${path}.${key}`, depth + 1)) return false;
+        }
       }
-      if (truncated) break;
-      continue;
     }
-    truncated ||= collectStringsRecursively(value, `spec.${key}`, out);
-    if (truncated) break;
+    return true;
   }
-  return { inputs: out, truncated };
+  const truncated = !visit(payload, "spec", 0);
+  return { inputs, keys: [...keys], truncated };
 }
 
 export function collectSpecTextInputs(payload: Record<string, unknown>): SpecTextInput[] {
   return collectSpecTextInputReport(payload).inputs;
+}
+
+function normalized(values: string[]): string[] {
+  return values.flatMap(value => {
+    const folded = value.normalize("NFKC");
+    return folded === value ? [] : [folded];
+  });
 }
 
 export interface ModerationReason {
@@ -371,9 +310,8 @@ export interface ScanResult {
   truncated: boolean;
 }
 
-/** One representative match per rule keeps the response bounded for repeated text. */
-function firstMatch(rule: PolicyRule, inputs: SpecTextInput[]): string | undefined {
-  for (const { value } of inputs) {
+function firstMatch(rule: PolicyRule, inputs: string[]): string | undefined {
+  for (const value of inputs) {
     for (const pattern of rule.patterns) {
       // Global patterns can find a separate instruction after an allowed example.
       const matches = pattern.global ? value.matchAll(pattern) : [pattern.exec(value)];
@@ -392,8 +330,11 @@ function firstMatch(rule: PolicyRule, inputs: SpecTextInput[]): string | undefin
  * pass.
  */
 export function scanPayload(payload: Record<string, unknown>, listing = false): ScanResult {
-  if (listing) return scanListing(payload);
-  const { inputs: original, truncated } = collectSpecTextInputReport(payload);
+  return scanText(payload, listing, false);
+}
+
+export function scanText(payload: Record<string, unknown>, listing: boolean, excerpts: boolean): ScanResult {
+  const { inputs, keys, truncated } = collectSpecTextInputReport(payload);
   if (truncated) {
     return {
       verdict: "blocked",
@@ -404,20 +345,40 @@ export function scanPayload(payload: Record<string, unknown>, listing = false): 
       reasons: [{ ruleId: "INPUT_TRUNCATED", category: "input_limit", excerpt: "" }],
     };
   }
-  const inputs = original.map(entry => ({ ...entry, value: reviewText(entry.value) }));
+  const values = inputs.map(input => input.value);
+  const extra = [keys, normalized(values), normalized(keys)];
+  if (listing) {
+    // Feed the shared listing rules plain strings. Keep their empty-content check on values alone.
+    let source = values;
+    let result = scanListing({ values });
+    for (const group of extra) {
+      if (!group.length) continue;
+      const check = scanListing({ values: group });
+      if (check.riskScore > result.riskScore) {
+        result = check;
+        source = group;
+      }
+    }
+    return {
+      ...result,
+      reasons: result.reasons.map(r => excerpts ? checkReason(r, source) : { ...r, excerpt: "" }),
+    };
+  }
+  const original = values.concat(...extra);
+  const text = original.map(reviewText);
   let hasReject = false;
   let hasWarning = false;
   let categoryMask = 0n;
   const reasons: ModerationReason[] = [];
   for (const rule of POLICY_RULES) {
-    const excerpt = firstMatch(rule, inputs);
+    const excerpt = firstMatch(rule, text);
     if (excerpt === undefined) continue;
-    reasons.push({ ruleId: rule.ruleId, category: rule.category, excerpt: excerpt.slice(0, 80) });
+    reasons.push({ ruleId: rule.ruleId, category: rule.category, excerpt: excerpts ? excerpt : "" });
     categoryMask |= rule.categoryBit;
     if (rule.severity === "reject") hasReject = true;
     else if (rule.severity === "warning") hasWarning = true;
   }
-  const commercial = screenService(original.map(({ value }) => value));
+  const commercial = screenService(original);
   categoryMask |= commercial.mask;
   hasReject ||= commercial.action === "block";
   hasWarning ||= commercial.action === "review";
@@ -435,6 +396,6 @@ export function scanPayload(payload: Record<string, unknown>, listing = false): 
     riskScore: HEURISTIC_RISK_SCORE[verdict],
     categoryMask,
     truncated: false,
-    reasons,
+    reasons: excerpts ? reasons.map(r => checkReason(r, original)) : reasons,
   };
 }

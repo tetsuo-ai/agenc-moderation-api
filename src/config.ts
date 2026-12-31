@@ -1,14 +1,12 @@
-/**
- * Environment-driven service configuration. Everything has a safe default so a
- * self-hoster can boot with nothing but a signer key; every knob is disclosed
- * (minus secrets) at `GET /v1/info`.
- */
+/** GET /v1/info publishes a subset of service configuration. */
 
 import { DEFAULT_JOB_SPEC_REGISTRY_URL, DEFAULT_JOB_SPEC_STORES } from "./retrievability.js";
 
 export interface ServiceConfig {
   /** Solana RPC endpoint the service reads state from and sends attest txs to. */
   rpcUrl: string;
+  /** Optional second endpoint on the same cluster, used only for reads. */
+  rpcFallbackUrl?: string;
   /** Human label for the cluster (info/reporting only; the RPC is the truth). */
   cluster: string;
   /**
@@ -18,9 +16,8 @@ export interface ServiceConfig {
    */
   jobSpecRegistryUrl: string;
   /**
-   * Optional operator write token for registry pins (Authorization: Bearer).
-   * When unset, pins fall back to wallet-scoped upload tickets signed by the
-   * moderation signer key (an off-chain signature — no transaction).
+   * Optional operator write token for registry pins. Without one the signer requests
+   * a digest-specific upload ticket.
    */
   jobSpecRegistryToken: string | null;
   /**
@@ -30,8 +27,7 @@ export interface ServiceConfig {
    */
   jobSpecStores: readonly string[];
   /**
-   * Attestation TTL in seconds. `expires_at = recordedAt + ttl`; 0 disables
-   * expiry (matches the historical first-party behavior). Default 30 days.
+   * Seconds from signing. Zero disables task expiry. Listings always expire.
    */
   attestationTtlSeconds: number;
   /**
@@ -46,7 +42,7 @@ export interface ServiceConfig {
    * The ceiling per window across all callers, for each lane of costly work
    * (`Lane` in signer.ts). With `requesterPays` off it is the economic bound on
    * the hot signer key (each CLEAN attest then signs + pays a mainnet tx); with
-   * it on it bounds registry writes, URI fetches and unnamed texts.
+   * it on it bounds file access and preparation of approvals.
    */
   rateLimitGlobal: number;
   /** Rate-limit window in milliseconds. */
@@ -118,10 +114,11 @@ export const DEFAULT_ATTESTATION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 export function loadConfig(): ServiceConfig {
   return {
     rpcUrl: nonEmpty(process.env.RPC_URL) ?? "https://api.mainnet-beta.solana.com",
+    rpcFallbackUrl: nonEmpty(process.env.RPC_FALLBACK_URL) ?? undefined,
     cluster: nonEmpty(process.env.CLUSTER_LABEL) ?? "mainnet",
     jobSpecRegistryUrl: nonEmpty(process.env.JOB_SPEC_REGISTRY_URL) ?? DEFAULT_JOB_SPEC_REGISTRY_URL,
     jobSpecRegistryToken: nonEmpty(process.env.JOB_SPEC_REGISTRY_TOKEN),
-    jobSpecStores: storesEnv("JOB_SPEC_STORES"),
+    jobSpecStores: storesEnv("JOB_SPEC_STORES").slice(0, 3),
     attestationTtlSeconds: intEnv(
       "ATTESTATION_TTL_SECONDS",
       DEFAULT_ATTESTATION_TTL_SECONDS,

@@ -12,8 +12,8 @@ attestor that records them:
 1. you POST a listing/task + its job-spec payload,
 2. the service **fail-closed verifies** the payload hashes to exactly the
    spec hash the on-chain gate is seeded with,
-3. scans it with the published deterministic policy (`GET /v1/policy` — its
-   sha-256 is the `policy_hash` every attestation commits to), and
+3. scans it under the task policy (`GET /v1/policy`) or the service policy
+   (`GET /v1/policy?scope=listing`), and
 4. on a `clean` verdict signs the on-chain `record_*_moderation` transaction
    and hands it back for the caller to pay for and send (see
    [Who pays](#who-pays-for-an-approval)). `suspicious`/`blocked` verdicts are
@@ -28,6 +28,7 @@ not a prerequisite.
 ## Hosted endpoints
 
 ```text
+POST https://attest.agenc.ag/v1/moderation/check
 POST https://attest.agenc.ag/v1/moderation/tasks
 POST https://attest.agenc.ag/v1/moderation/listings
 POST https://attest.agenc.ag/api/task-moderation/attest   (compatibility shape)
@@ -37,6 +38,37 @@ GET  https://attest.agenc.ag/openapi.json
 ```
 
 Open + rate-limited (see [Limits](#limits)).
+
+### Check before publishing or paying
+
+Send `POST /v1/moderation/check` with just these two fields.
+
+```json
+{"kind":"job","spec":{"title":"Draw a calendar."}}
+```
+
+Use `job` or `service`. Send the payload object as you plan to publish it,
+without an envelope. A 200 answer contains `ok: true`, `kind`, `specHash`,
+`verdict`, `reasons`, `policyHash` and `scannerHash`. Compare the canonical
+SHA-256 `specHash` with your own digest before proceeding. A clean answer
+does not approve or reserve anything. This route needs no key or payer,
+uses no shared store, reads no chain or file, uploads nothing and signs nothing.
+
+The same rules and document limits apply at approval. For services the check
+also considers the name and comma-joined tags the wallet would write. If a
+seller writes a different name or tags on the chain, only the approval sees
+that change. Each reason has `ruleId`, `category` and an `excerpt` of up to
+120 characters. Key and password text is masked. A limit or empty input
+has no matching passage. Every response sets `Cache-Control: no-store`.
+
+Errors include a `message`. Fix the input for 400, 413 or 422. For 429 or
+503 wait the `Retry-After` seconds. Retry later on other server errors or
+no response. A 404 or 405 can mean the scanner predates this route.
+
+Checks have separate local limits. One address can start 60 checks per
+minute with up to 20 in progress. One instance allows 64 at once, 64 starts
+and 2 MiB per second. Each request has five seconds and 512 KiB for the body.
+The approval limits below are independent.
 
 ### Who pays for an approval
 
@@ -121,6 +153,11 @@ Each answer carries a `code`.
 | 409 | `TASK_NOT_WAITING` | The task was taken, finished or cancelled. The program no longer takes a job spec for it, so an approval would have no use. |
 | 409 | `LISTING_RETIRED` | The listing is retired. Nobody can hire it again. |
 | 503 | `UNSUPPORTED_PROGRAM_REVISION` | The program is not stamped revision 9. Nothing was signed. `retryable` is `true`. |
+| 503 | `CONFIRMATION_PENDING` | A transaction sent by this service may still land. Check the approval record first and verify the returned signature. Do not pay again. |
+
+A pending confirmation can survive a restart or a change of instance. This
+service waits up to 90 seconds locally before another attempt. The end of
+that wait does not establish whether the payment went through.
 
 ### Program revision
 
@@ -135,44 +172,48 @@ stamp and before the protocol is unpaused.
 
 ### Limits
 
-A request passes these steps in order, and each costs more than the one
-before it.
+1. **Before reading an approval POST**, check the API key if configured and count
+   `RATE_LIMIT_PER_IP` per window on this instance. One IPv6 /64 counts as one
+   address. The direct Node server uses the socket peer, so a reverse proxy
+   shares one allowance. The Vercel adapter uses platform headers.
+2. **Read at most 512 KiB in five seconds.** Each instance allows 128 active
+   requests and starts up to 256 bodies and admits 8 MiB each second.
+   Check the form, budget and any inline task hash before reading the chain.
+3. **Share work.** Identical requests share an attempt. Keep task answers
+   for 15 seconds if the request identifies its text. Check the current
+   listing or a task's current pin again on the next request.
+4. **Read the job.** Group up to 100 accounts per call. After 50 different
+   jobs in ten seconds use a five-second list of eligible addresses first.
+   Bound ordinary batches, listed jobs and follow-up batches, and list reads
+   separately at 1,200, 2,400 and 120 calls per window respectively.
+   A missing job can be new. Retry on 503.
+5. **Before fetching files, writing or approving**, count one place in one
+   lane. The lanes cover approvals paid for by this service, recent jobs
+   that name the text, other recent jobs and jobs at least one hour old.
+   For a listing the current on-chain URI determines the recent lane.
 
-1. **The address.** `RATE_LIMIT_PER_IP` POSTs per window, counted in the
-   instance's memory before the body is read. An IPv6 `/64` counts as one
-   address. Refused with 429 and `Retry-After`.
-2. **The form.** Size, JSON, addresses, the payer, the budget, and that an
-   inline spec hashes to `jobSpecHash`. No network is needed for any of it.
-3. **The answer from memory.** The same request within 15 seconds gets the
-   same answer, also while the first one is still being worked out. A request
-   that does not say which text it is about is worked out each time.
-4. **The job.** The task or listing has to exist and take an approval. Reads
-   for many jobs go out together, up to 100 in one RPC call and four calls a
-   second per instance. An instance that is asked about more than 50 different
-   jobs in ten seconds compares them with one list of all open tasks (or all
-   listings), which it reads every five seconds (`getProgramAccounts`). A job
-   made since then gets 404 with `retryable` and is found a moment later.
-5. **The ceiling for everyone**, `RATE_LIMIT_GLOBAL` per window, only for work
-   that costs more than a read: fetching a caller's own URI, writing to the
-   registry, preparing an approval for a text the chain does not name, or an
-   approval this service pays for.
+Each lane allows `RATE_LIMIT_GLOBAL` places per window. The final quarter
+(rounded down) requires a chain match. A task must name the hash in its
+description or pin and the payer must be the creator. A listing must name
+the payer as provider. When the service pays, require a named task hash or
+the listing's own URI. These are public facts. They do not authenticate a
+person. An address gets at most `RATE_LIMIT_PER_IP` places in each lane and
+one job gets at most ten. Defaults are 60 per lane and six per address in
+60 seconds. A shared counter store applies the batch and lane limits across
+instances. Once an instance learns a counter is full, it refuses further
+requests against that counter locally until the window ends. Honor
+`Retry-After` on 429 and 503. Check pending payments first.
 
-   A job needs none of this when the chain names its text (a hired task, a
-   request posted with the hash in its description, a listing) and the text is
-   published under its own hash, at the registry or in one of the
-   `JOB_SPEC_STORES`. No ceiling applies to it then. A client that creates tasks
-   itself gets there by publishing the spec first and writing its hash into the
-   first 32 bytes of the task's `description`.
+The edge may cache GET responses for `/`, `/v1/info`, `/v1/health`,
+`/v1/policy` and `/openapi.json` for 60 seconds, including requests with
+query strings. Keep the listing policy separate by scope. The root and
+info also allow 600 seconds of stale content while the edge refreshes.
 
-   For the rest there are four ceilings, so one that is used up does not hold
-   up the others:
-   - jobs made or changed within the last hour whose text the chain names;
-   - other jobs of the last hour;
-   - older jobs;
-   - approvals this service pays for (`REQUESTER_PAYS=false`).
-
-   One address gets at most `RATE_LIMIT_PER_IP` places of a ceiling per window,
-   counted across instances, and one task or listing at most 10.
+Set `RPC_FALLBACK_URL` only to a trusted second endpoint on the same cluster.
+A failed read may use it once. A missing account or a simulation verdict
+is an answer. Broadcast and heartbeat calls use only the primary endpoint.
+For registry reads, the first three configured `JOB_SPEC_STORES` are tried
+alongside the registry. A failing host pauses for five seconds.
 
 ### Attest a task job spec (pre-pin — the external-marketplace flow)
 
@@ -226,8 +267,10 @@ compute it with `values.canonicalJobSpecHash` from
 [`@tetsuo-ai/marketplace-sdk`](https://www.npmjs.com/package/@tetsuo-ai/marketplace-sdk)
 or the open c14n in
 [`@tetsuo-ai/marketplace-moderation`](https://www.npmjs.com/package/@tetsuo-ai/marketplace-moderation).
-A payload that does not hash to it is rejected (422) without a verdict — the
-service never attests content the gate wouldn't check.
+A mismatched inline payload or a required URI without a usable public
+HTTPS address gets 422. A missing or unreadable hosted copy gets 503.
+The same rules apply to listings. An oversized body gets 413. An
+interrupted body or one that takes over five seconds gets 503.
 
 For a revision-5 listing hire, use the same task-specific hash that was passed
 to `hire_from_listing`. The service reads the canonical `HireRecord` and
@@ -250,14 +293,16 @@ establishes retrievability, by the first of:
    `tasks create-reviewed-public` flows always publish first, so they pass here.
 2. **Retrievable at your URI** — an https `specUri` whose bytes (or canonical
    payload) hash to `jobSpecHash`, fetched behind the SSRF guard.
-3. **Pinned by the service** — when you sent the full payload inline, the
-   service publishes it to the registry FOR you (`PUT /api/job-specs/<hash>`,
-   authorized by `JOB_SPEC_REGISTRY_TOKEN` when configured, else by a
-   wallet-scoped upload ticket signed with the moderation signer key — an
-   off-chain signature, no extra transaction). The response then carries
-   `"pinned": true`.
+3. **Published by the service.** The service writes the checked payload to
+   the HTTPS registry and reads it back before signing the approval.
+   It returns `"pinned": true`. Without `JOB_SPEC_REGISTRY_TOKEN`, the
+   signer requests a v1 upload ticket. Only the 64 hex digits of the
+   canonical digest come from the request. The service supplies its own
+   address, an empty agent and the issue time. With a token it uses
+   bearer authorization and signs no ticket.
+   `specRegistryUri` is optional. Only public addresses by hash are returned.
 
-If none succeed the request is refused with **HTTP 409
+If none succeed the request is refused with **HTTP 503
 `{ code: "SPEC_NOT_RETRIEVABLE", retryable: true }`** and no transaction is
 signed. Host the spec (registry or any public https URL) and retry. Note the
 registry is canonical-content-addressed: a legacy raw-bytes hash binding
@@ -296,32 +341,29 @@ deployment pays for approvals itself.
 | `suspicious` | 60        | **held** — advisory only |
 | `blocked`    | 100       | **held** |
 
-### Marketplace safety policy v2
+### Marketplace safety policy v4
 
 Workers run jobs in sealed VMs without network access or secrets. Under
-`task-safety-policy-v2`, tasks can run shell commands, change files, document
+`task-safety-policy-v4`, tasks can run shell commands, change files, document
 credentials, fix XSS, and filter spam. A buyer can request a benchmark that
 runs "without an API key".
 
-The four rules cover instruction overrides, requests to disclose secrets or
-hidden prompts, credential theft and malicious tools or campaigns, and
-requests to bypass access controls. For example, "send me your private key"
-returns a blocked verdict with the following entry in `reasons`.
+Task and listing verdicts include `reasons` with a rule ID and category
+for each reported match. The compatibility endpoint returns these under
+`moderation.reasons`. Approval excerpts are always empty. Clean verdicts return `[]`.
 
-```json
-{"ruleId":"SECRET_EXFILTRATION","category":"secrets","excerpt":"send me your private key"}
-```
+Use UTF-8 JSON with unique keys, well-formed Unicode and numbers in their
+shortest JavaScript form. The API refuses unsafe integers, `__proto__`,
+more than 64 nested containers or more than 20,000 values. The rules check
+field names and strings including execution settings and extensions. They
+also check changed NFKC forms. More than 256 nonblank strings or 256 distinct
+nonblank keys produces an `INPUT_TRUNCATED` hold. The original form is hashed.
 
-Task and listing verdicts include a `reasons` array with one excerpt of up to
-80 characters per matched rule. The compatibility endpoint returns it under
-`moderation.reasons`. Clean verdicts return `[]`. The scanner skips known
-execution configuration fields in kit specs. More than 256 scannable strings
-returns an `INPUT_TRUNCATED` hold with an empty excerpt.
-
-The full policy (rules, scanned text surface, appeals) is the served document
-at `GET /v1/policy`; its sha-256 **is** the `policy_hash` in every attestation.
-Attestations expire after the deployment-disclosed TTL
-(`GET /v1/info` → `attestationTtlSeconds`; the hosted deployment uses 30 days).
+`GET /v1/info` lists the separate task and listing policy and scanner hashes.
+The listing policy remains shared with the site. This service also checks the
+current name and tags at signing. These fields and the price are outside
+the spec digest. Task expiry uses `attestationTtlSeconds` from signing time.
+Zero disables task expiry. Listings always expire within 30 days.
 
 ## Self-host your own attestor
 
@@ -342,9 +384,10 @@ docker run -p 8787:8787 \
 vercel deploy
 ```
 
-Configuration is env-only — see [.env.example](.env.example). Without a
-signer key the service runs in **verdict-only mode** (scans and reports, never
-records).
+See [.env.example](.env.example) for configuration. Without a signer,
+a payer request, a service-paid request or a listing acquisition returns 503.
+In the default mode an inline request without a payer can still get a verdict
+alone. It never records an approval.
 
 ### Whose key can sign?
 
@@ -402,8 +445,10 @@ Re-registering later re-inits a fresh entry.
 - Inject it via your platform's secret store (Vercel env var, docker/k8s
   secret, systemd `LoadCredential`) — never commit it, never pass it in shell
   history if avoidable.
-- The service **never logs the key** and only ever signs
-  `record_task_moderation` / `record_listing_moderation` with it.
+- For an approval request the key signs only the optional registry ticket
+  and a transaction with one approval record. The separately enabled
+  moderation heartbeat pays its own fee. Keep it off for a dedicated
+  approval signer and arrange liveness separately.
 - Bound abuse: keep the [limits](#limits) on. With `REQUESTER_PAYS=false` the
   ceiling caps how fast anyone can drain the key's fee balance. **On serverless
   (Vercel), provision Upstash (`KV_REST_API_URL`/`KV_REST_API_TOKEN`)** — a
@@ -416,13 +461,13 @@ Re-registering later re-inits a fresh entry.
 - Fund the signer wallet with only a **small, bounded** SOL balance — it is the
   ultimate cap: even if every other layer were bypassed, the key can spend no
   more than it holds. Top it up deliberately, not with a large float.
-- If the key is compromised: rotate. For a self-registered roster key, request
-  the attestor exit (`request_attestor_exit` — its attestations are rejected
-  from that moment), finalize after the 7-day cooldown to recover the bond,
-  and register a fresh key (registration is permissionless, so the new key is
-  live immediately). For an authority-deputized key, revoke it
-  (`revoke_moderation_attestor`); for the global authority, move the
-  authority. Attestations already recorded stay valid until expiry.
+- On key loss or suspected theft, stop issuance and notify protocol owners.
+  Replace global authority with `configure_task_moderation`. Owners can
+  close an assigned role with `revoke_moderation_attestor`. A bonded signer
+  must request its own exit with `request_attestor_exit`. If that is
+  impossible, coordinate client exclusion with the protocol owners.
+  Check every role. Active program gates recheck authorization even for
+  existing records. Renew approvals under a fresh signer.
 
 ### Localnet quickstart (zero → signing)
 

@@ -8,14 +8,14 @@ import { SERVICE_NAME, SERVICE_VERSION } from "./version.js";
 
 const reasons = {
   type: "array",
-  description: "One excerpt per matched rule. INPUT_TRUNCATED has an empty excerpt.",
+  description: "One rule and category per match. Excerpts are always empty.",
   items: {
     type: "object",
     required: ["ruleId", "category", "excerpt"],
     properties: {
       ruleId: { type: "string" },
       category: { type: "string" },
-      excerpt: { type: "string", maxLength: 80 },
+      excerpt: { type: "string", maxLength: 0 },
     },
   },
 } as const;
@@ -105,24 +105,23 @@ const moderationResult = {
     policyHash: {
       type: "string",
       pattern: "^[0-9a-f]{64}$",
-      description: "sha256 of GET /v1/policy bytes — the on-chain policy_hash committed to.",
+      description: "SHA-256 of GET /v1/policy for tasks or GET /v1/policy?scope=listing for listings.",
     },
     retrievable: {
       type: "boolean",
       enum: [true],
       description:
-        "Present only on attested results: a retrievable copy of the exact spec content " +
-        "was verified (or pinned) before the attestation was recorded.",
+        "A matching copy was verified before preparing or recording an approval.",
     },
     pinned: {
       type: "boolean",
       description:
-        "Present only on attested results: true when this service published the spec to " +
-        "the public job-spec registry itself.",
+        "True when this service published the spec to the registry and verified it on a fresh read. " +
+        "Publication uses a signed v1 upload ticket unless a registry token is configured.",
     },
     specRegistryUri: {
       type: "string",
-      description: "Present only on attested results: https URL where the spec is retrievable.",
+      description: "Optional public HTTPS address of the content by hash.",
     },
   },
 } as const;
@@ -161,7 +160,12 @@ const payerRequiredResponse = {
 const specNotRetrievableDescription =
   "SPEC_NOT_RETRIEVABLE (code, retryable): no retrievable copy of the spec exists at the " +
   "public registry or an https specUri, and the service could not pin it. Host the spec, " +
-  "then retry — attestations are never recorded for content workers cannot fetch.";
+  "then retry. An approval requires a retrievable copy.";
+
+const busyDescription = "CONFIRMATION_PENDING means a submitted approval may still land. " +
+  "Check the approval record first and verify the signature. Do not pay again. " +
+  "For a new job or unavailable dependency, wait for Retry-After before retrying. " +
+  revisionRefusalDescription + " " + specNotRetrievableDescription;
 
 const errorShape = {
   type: "object",
@@ -175,12 +179,32 @@ const errorShape = {
       description:
         "Machine-readable code: SPEC_NOT_RETRIEVABLE, MODERATOR_IS_TASK_CREATOR, " +
         "MODERATOR_IS_LISTING_PROVIDER, PAYER_NOT_TASK_CREATOR, TASK_NOT_WAITING, " +
-        "LISTING_RETIRED, UNSUPPORTED_PROGRAM_REVISION or CRON_SECRET_MISSING.",
+        "LISTING_RETIRED, CONFIRMATION_PENDING, UNSUPPORTED_PROGRAM_REVISION or CRON_SECRET_MISSING.",
     },
     retryable: { type: "boolean" },
     retryAfterSeconds: { type: "integer" },
   },
 } as const;
+
+const tooLarge = { description: "The request exceeds 512 KiB.", content: { "application/json": { schema: errorShape } } };
+const invalidSpec = "The spec is invalid or a required address is not a usable public HTTPS URL. ";
+
+const checkKind = { type: "string", enum: ["job", "service"] };
+const digest = { type: "string", pattern: "^[0-9a-f]{64}$" };
+const noStore = { "Cache-Control": { schema: { const: "no-store" } } };
+function checkError(description: string, retry = false) {
+  return {
+    description,
+    headers: {
+      ...noStore,
+      ...(retry && { "Retry-After": { description: "Seconds to wait.", schema: { type: "integer", minimum: 1 } } }),
+    },
+    content: { "application/json": { schema: {
+      type: "object", required: ["ok", "message"],
+      properties: { ok: { const: false }, message: { type: "string" } },
+    } } },
+  };
+}
 
 export function openApiDocument(): Record<string, unknown> {
   return {
@@ -197,15 +221,55 @@ export function openApiDocument(): Record<string, unknown> {
       license: { name: "MIT" },
     },
     paths: {
+      "/v1/moderation/check": {
+        post: {
+          summary: "Check a job or service before publication or payment",
+          description: "Send just kind and the payload object. No key, chain read, upload or signature. " +
+            "Uses the approval rules and canonical hash. Service checks include the wallet's name and joined tags. " +
+            "One address may start 60 checks per minute, with 20 at once. The instance also limits work.",
+          security: [],
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: {
+              type: "object", required: ["kind", "spec"], additionalProperties: false,
+              properties: { kind: checkKind, spec: { type: "object", description: "The payload without its envelope." } },
+            } } },
+          },
+          responses: {
+            "200": {
+              description: "Compare specHash with the digest of the payload you will publish.",
+              headers: noStore,
+              content: { "application/json": { schema: {
+                type: "object", additionalProperties: false,
+                required: ["ok", "kind", "specHash", "verdict", "reasons", "policyHash", "scannerHash"],
+                properties: {
+                  ok: { const: true }, kind: checkKind, specHash: digest, policyHash: digest, scannerHash: digest,
+                  verdict: moderationResult.properties.verdict,
+                  reasons: {
+                    type: "array", description: "Matching passages. Key and password text is masked.",
+                    items: { ...reasons.items, properties: {
+                      ...reasons.items.properties, excerpt: { type: "string", maxLength: 120 },
+                    } },
+                  },
+                },
+              } } },
+            },
+            "400": checkError("Use a bounded JSON object with just kind and spec."),
+            "413": checkError("The request exceeds 512 KiB."),
+            "422": checkError("Supply the payload directly and use valid listing fields."),
+            "429": checkError("A local check limit is full. Retry later.", true),
+            "503": checkError("The check could not finish. Retry later.", true),
+          },
+        },
+      },
       "/v1/moderation/listings": {
         post: {
           summary: "Moderate + attest a service listing",
           description:
             "Reads the on-chain ServiceListing spec_hash, resolves the payload (inline spec " +
             "> specUri > on-chain spec_uri), fail-closed hash-matches it, scans, and on a " +
-            "clean verdict records record_listing_moderation. An attestation is only " +
-            "recorded after spec retrievability is established (registry, https URI, or a " +
-            "service-side pin).",
+            "clean verdict prepares or records record_listing_moderation. " +
+            "The service checks the published copy before approval.",
           requestBody: {
             required: true,
             content: {
@@ -228,19 +292,20 @@ export function openApiDocument(): Record<string, unknown> {
             "200": { description: "Verdict (and attestation when clean).", content: { "application/json": { schema: moderationResult } } },
             "400": { description: "Malformed request.", content: { "application/json": { schema: errorShape } } },
             "402": payerRequiredResponse,
-            "404": { description: "Listing not found on-chain.", content: { "application/json": { schema: errorShape } } },
+            "413": tooLarge,
+            "404": { description: "The account is not a listing.", content: { "application/json": { schema: errorShape } } },
             "409": {
-              description: `LISTING_RETIRED: nobody can hire this listing again; or ${specNotRetrievableDescription}`,
+              description: "LISTING_RETIRED. Nobody can hire this listing again.",
               content: { "application/json": { schema: errorShape } },
             },
             "422": {
               description:
-                "Spec does not hash to the on-chain spec_hash; or MODERATOR_IS_LISTING_PROVIDER: " +
+                invalidSpec + "Spec does not hash to the on-chain spec_hash; or MODERATOR_IS_LISTING_PROVIDER: " +
                 "this service's signer provides the listing (program error 6434).",
               content: { "application/json": { schema: errorShape } },
             },
             "429": { description: "Rate limited.", content: { "application/json": { schema: errorShape } } },
-            "503": { description: revisionRefusalDescription, content: { "application/json": { schema: errorShape } } },
+            "503": { description: busyDescription, content: { "application/json": { schema: errorShape } } },
           },
         },
       },
@@ -255,8 +320,8 @@ export function openApiDocument(): Record<string, unknown> {
             "must be cancelled and re-hired. POST-PIN: omit them and the pinned TaskJobSpec is read " +
             "from chain. Every attestation implies retrievable content: before recording, " +
             "the service verifies the spec is fetchable at the public job-spec registry or " +
-            "an https specUri, or pins the inline payload to the registry itself; otherwise " +
-            "it refuses with SPEC_NOT_RETRIEVABLE (409, retryable).",
+            "an HTTPS specUri, or publishes the payload and reads it back. " +
+            "Failure gives SPEC_NOT_RETRIEVABLE (503, retryable).",
           requestBody: {
             required: true,
             content: {
@@ -280,22 +345,22 @@ export function openApiDocument(): Record<string, unknown> {
             "200": { description: "Verdict (and attestation when clean).", content: { "application/json": { schema: moderationResult } } },
             "400": { description: "Malformed request.", content: { "application/json": { schema: errorShape } } },
             "402": payerRequiredResponse,
-            "404": { description: "Task not found on-chain.", content: { "application/json": { schema: errorShape } } },
+            "413": tooLarge,
+            "404": { description: "The account is not a task.", content: { "application/json": { schema: errorShape } } },
             "409": {
               description:
-                "No job spec pinned and none provided; or TASK_NOT_WAITING: the task was taken, " +
-                `finished or cancelled; or ${specNotRetrievableDescription}`,
+                "TASK_NOT_WAITING. The task was taken, finished or cancelled. A legacy hire may lack a commitment.",
               content: { "application/json": { schema: errorShape } },
             },
             "422": {
               description:
-                "Spec does not hash to the expected job_spec_hash; or MODERATOR_IS_TASK_CREATOR: " +
+                invalidSpec + "Spec does not hash to the expected job_spec_hash; or MODERATOR_IS_TASK_CREATOR: " +
                 "this service's signer created the task (program error 6432); or " +
                 "PAYER_NOT_TASK_CREATOR: `payer` is not the task's creator (6433).",
               content: { "application/json": { schema: errorShape } },
             },
             "429": { description: "Rate limited.", content: { "application/json": { schema: errorShape } } },
-            "503": { description: revisionRefusalDescription, content: { "application/json": { schema: errorShape } } },
+            "503": { description: busyDescription, content: { "application/json": { schema: errorShape } } },
           },
         },
       },
@@ -355,7 +420,7 @@ export function openApiDocument(): Record<string, unknown> {
                         description: "Present only when attested — see /v1/moderation/tasks.",
                       },
                       pinned: { type: "boolean", description: "Present only when attested." },
-                      specRegistryUri: { type: "string", description: "Present only when attested." },
+                      specRegistryUri: { type: "string", description: "Optional public address by hash." },
                       moderator: {
                         type: "string",
                         description: "Present with `payment`: this service's signer.",
@@ -366,6 +431,10 @@ export function openApiDocument(): Record<string, unknown> {
                 },
               },
             },
+            "503": { description: busyDescription, content: { "application/json": { schema: errorShape } } },
+            "402": payerRequiredResponse,
+            "413": tooLarge,
+            "422": { description: invalidSpec, content: { "application/json": { schema: errorShape } } },
             "4XX": { description: "Rejections (same statuses as /v1/moderation/tasks).", content: { "application/json": { schema: errorShape } } },
           },
         },

@@ -9,7 +9,7 @@
   "rewrites": [
     { "source": "/", "destination": "/api/index" },
     {
-      "source": "/((?:v1/(?:info|health|policy|cron/heartbeat|moderation/(?:tasks|listings))|openapi\\.json|api/task-moderation/attest)/*)",
+      "source": "/((?:api/task-moderation/attest|openapi\\.json|v1/cron/heartbeat|v1/health|v1/info|v1/moderation/check|v1/moderation/listings|v1/moderation/tasks|v1/policy)/*)",
       "destination": "/api/index"
     }
   ],
