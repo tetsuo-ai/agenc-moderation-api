@@ -1,3 +1,4 @@
+import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "./listingPolicy.js";
 /**
  * Attestation core: fail-closed moderation signer.
  *
@@ -846,7 +847,7 @@ export type CheckedSpec = Omit<ResolvedSpec, "payload"> &
 /** Fetch a spec, check it and scan it. The text itself is not kept: nothing needs it again. */
 async function fetchAndScan(params: Parameters<typeof resolveSpecAgainstHash>[0]): Promise<CheckedSpec> {
   const { payload, ...spec } = await resolveSpecAgainstHash(params);
-  return { ...spec, payload: null, scan: scanPayload(payload) };
+  return { ...spec, payload: null, scan: scanPayload(payload, params.what === "listing spec") };
 }
 
 /**
@@ -870,7 +871,7 @@ async function resolveSpec(
     targetHashHex,
   );
   if (named) {
-    const found = await recent.publishedSpecs.get(targetHashHex, async () => {
+    const found = await recent.publishedSpecs.get(what + ":" + targetHashHex, async () => {
       let failure: unknown;
       for (const address of new Set([...addresses.filter((known) => known === specUri), ...addresses])) {
         try {
@@ -886,7 +887,7 @@ async function resolveSpec(
   }
   // Only what the address answers is remembered for others, not that this
   // request got no place in its ceiling.
-  const key = `${targetHashHex} ${specUri}`;
+  const key = `${what} ${targetHashHex} ${specUri}`;
   if (!recent.fetchedSpecs.has(key)) await admit();
   return recent.fetchedSpecs.get(key, () => fetchAndScan({ targetHashHex, specUri, what }));
 }
@@ -995,9 +996,13 @@ export async function attestListing(
     }
     throw error;
   });
-  const scan = resolved.scan ?? scanPayload(resolved.payload);
+  // A cached spec may be shared by multiple listings with different public names.
+  const specScan = resolved.scan ?? scanPayload(resolved.payload, true);
+  const listingName = new TextDecoder().decode(Uint8Array.from(maybe.data.name ?? [])).replace(/\0+$/, "");
+  const nameScan = listingName.trim() ? scanPayload({ title: listingName }, true) : specScan;
+  const scan = nameScan.riskScore > specScan.riskScore ? nameScan : specScan;
 
-  const policyHash = moderationPolicyHashHex();
+  const policyHash = SERVICE_POLICY_HASH;
   if (scan.verdict !== "clean" || moderator === null) {
     // Held verdict, or verdict-only mode (no signer configured — disclosed at /v1/info).
     return {
@@ -1029,7 +1034,9 @@ export async function attestListing(
     what: "listing spec",
   }, { published: recent.published, elsewhere: recent.elsewhere, beforeWork: admit });
 
-  const ttl = expiresAt(deps.attestationTtlSeconds);
+  const configured = deps.attestationTtlSeconds;
+  const ttl = expiresAt(Number.isSafeInteger(configured) && configured > 0
+    ? Math.min(configured, MAX_LISTING_SECONDS - 60) : MAX_LISTING_SECONDS - 60);
   const instruction = (await facade.recordListingModeration({
     listing: listingAddr,
     moderator,
@@ -1038,8 +1045,8 @@ export async function attestListing(
     status: MODERATION_STATUS.CLEAN,
     riskScore: scan.riskScore,
     categoryMask: scan.categoryMask,
-    policyHash: moderationPolicyHashBytes(),
-    scannerHash: scannerHashBytes(),
+    policyHash: new Uint8Array(Buffer.from(SERVICE_POLICY_HASH, "hex")),
+    scannerHash: new Uint8Array(Buffer.from(SERVICE_SCANNER_HASH, "hex")),
     expiresAt: ttl.onChain,
   })) as Instruction;
 

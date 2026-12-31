@@ -1,3 +1,4 @@
+import { scanListing } from "./listingScanner.js";
 /**
  * Deterministic marketplace moderation (task-safety-policy-v2).
  * Scan requests for abusive actions. Workers run ordinary development tasks
@@ -389,7 +390,8 @@ function firstMatch(rule: PolicyRule, inputs: SpecTextInput[]): string | undefin
  * rule's bit (0 when clean). Over-cap input → blocked (hold), never a partial
  * pass.
  */
-export function scanPayload(payload: Record<string, unknown>): ScanResult {
+export function scanPayload(payload: Record<string, unknown>, listing = false): ScanResult {
+  if (listing) return scanListing(payload);
   const { inputs, truncated } = collectSpecTextInputReport(payload);
   if (truncated) {
     return {

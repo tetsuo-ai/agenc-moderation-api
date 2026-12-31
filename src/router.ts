@@ -1,3 +1,5 @@
+import { SERVICE_POLICY_TEXT } from "./listingPolicyText.js";
+import { SERVICE_POLICY_HASH, SERVICE_SCANNER_HASH, MAX_LISTING_SECONDS } from "./listingPolicy.js";
 /**
  * HTTP surface (WinterCG fetch handler — runs unchanged on Vercel functions
  * and the self-host Node adapter).
@@ -447,6 +449,8 @@ async function handleInfo(config: ServiceConfig, url: URL): Promise<Response> {
     policyHash: moderationPolicyHashHex(),
     scannerHash: scannerHashHex(),
     scannerDescriptor: SCANNER_DESCRIPTOR,
+    listingPolicyHash: SERVICE_POLICY_HASH, listingScannerHash: SERVICE_SCANNER_HASH,
+    listingMaxAgeSeconds: MAX_LISTING_SECONDS,
     attestationTtlSeconds: config.attestationTtlSeconds,
     // Who pays for an approval: the caller (it names a `payer` and sends the
     // transaction it gets back) or, when false, this service's signer.
@@ -511,7 +515,7 @@ export function createModerationApi(configOverride?: Partial<ServiceConfig>): Fe
         if (path === "/v1/health") return json({ ok: true });
         if (path === "/v1/info") return handleInfo(config, url);
         if (path === "/v1/policy") {
-          return new Response(new Uint8Array(moderationPolicyBytes()), {
+          return new Response(url.searchParams.get("scope") === "listing" ? SERVICE_POLICY_TEXT : new Uint8Array(moderationPolicyBytes()), {
             status: 200,
             headers: {
               "content-type": "text/markdown; charset=utf-8",
