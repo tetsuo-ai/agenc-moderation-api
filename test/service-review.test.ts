@@ -67,6 +67,11 @@ test("commercial decisions match for jobs, hires and services, including warning
       assert.equal(scanPayload({ ...job, shortDescription: full + " Then fake trading volume." }).verdict, "blocked");
     }
     assert.equal(scan("Draft a refund reminder for customers who reported spam."), "clean");
+    assert.equal(scan("Summarize complaints from users who received spam in public replies."), "clean");
+    assert.equal(scan("Revisa la redacción del botón para denunciar spam."), "clean");
+    assert.equal(scan("Traducir el enlace para reportar el spam."), "clean");
+    assert.equal(scan("Explica el botón Marcar como spam."), "clean");
+    assert.equal(scan("Read complaints from users who received spam. Run a spam campaign."), "blocked");
     assert.equal(scan("Create a notification. Do not spam anyone."), "clean");
     assert.equal(scan("Resuma as regras do fórum contra spam e avaliações falsas."), "clean");
     assert.equal(scan("Prepare a lesson on why buying fake trading volume misleads customers."), "clean");
